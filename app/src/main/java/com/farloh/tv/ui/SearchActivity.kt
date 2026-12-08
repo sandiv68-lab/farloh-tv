@@ -189,14 +189,14 @@ class SearchActivity : BaseActivity() {
         channelAdapter.onLongClick = { item, _ ->
             quickFavorite(this, Section.LIVE, item)
             favs = loadFavs()
-            channelAdapter.notifyDataSetChanged()
+            channelAdapter.refreshRows()
         }
         posterAdapter.onClick = { item, _ -> openItemDetails(this, item) }
         // Hold OK / long-press = Favourite (Menu key = more options).
         posterAdapter.onLongClick = { item, _ ->
             quickFavorite(this, if (item is Show) Section.SERIES else Section.MOVIES, item)
             favs = loadFavs()
-            posterAdapter.notifyDataSetChanged()
+            posterAdapter.refreshRows()
         }
         guideAdapter.onClick = { hit, _ -> openGuideHit(hit) }
         guideAdapter.onLongClick = { hit, _ ->
@@ -257,7 +257,7 @@ class SearchActivity : BaseActivity() {
     override fun onResume() {
         super.onResume()
         favs = loadFavs()
-        resultsRv.adapter?.notifyDataSetChanged()
+        resultsRv.adapter?.redrawRows()
     }
 
     // ---------------- Searching ----------------
@@ -561,7 +561,7 @@ class SearchActivity : BaseActivity() {
         val sec = when (item) { is LiveChannel -> Section.LIVE; is Show -> Section.SERIES; else -> Section.MOVIES }
         ItemOptions.show(this, sec, item, accountOf(item), playLive = { ext -> playChannel(pos, ext) }) {
             favs = loadFavs()
-            resultsRv.adapter?.notifyDataSetChanged()
+            resultsRv.adapter?.redrawRows()
         }
     }
 

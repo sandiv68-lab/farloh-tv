@@ -170,6 +170,15 @@ object FocusZoom {
     }
 }
 
+/**
+ * Redraws every row in place (e.g. a new watched bar or ★). Unlike notifyDataSetChanged(), which makes the
+ * list forget which row had the TV remote's highlight (so it jumps to the first button on the screen), this
+ * keeps it where it is.
+ */
+fun RecyclerView.Adapter<*>.redrawRows() {
+    if (itemCount > 0) notifyItemRangeChanged(0, itemCount, "redraw")
+}
+
 /** Minimal RecyclerView adapter with click / long-click / focus callbacks and a zoom on focus for TV remotes. */
 class SimpleAdapter<T>(
     private val layout: Int,
@@ -187,6 +196,12 @@ class SimpleAdapter<T>(
     var onFocus: ((T, Int) -> Unit)? = null
 
     private var recycler: RecyclerView? = null
+
+    /**
+     * Redraws the rows as they are (e.g. watched bars) without replacing them, so the TV remote's highlight
+     * stays where it is.
+     */
+    fun refreshRows() = redrawRows()
 
     /** Replaces the list. If a row had the focus (TV remote), the focus stays on that row instead of jumping away. */
     fun submit(list: List<T>) {

@@ -169,7 +169,7 @@ class BrowseActivity : BaseActivity() {
         super.onResume()
         // Re-draw only if favourites, history or parental settings changed while away.
         if (data != null && signature() != stateSignature) render(keepScroll = true)
-        else if (data != null && section != Section.LIVE) itemAdapter.notifyDataSetChanged() // watched bars
+        else if (data != null && section != Section.LIVE) itemAdapter.refreshRows() // watched bars
         updated.text = updatedText()
     }
 
@@ -664,7 +664,7 @@ class BrowseActivity : BaseActivity() {
     private fun openDetails(item: CatalogItem) = openItemDetails(this, item)
 
     private fun posterOptions(item: CatalogItem) {
-        ItemOptions.show(this, section, item, accountOf(item)) { render(keepScroll = true); itemAdapter.notifyDataSetChanged() }
+        ItemOptions.show(this, section, item, accountOf(item)) { render(keepScroll = true); itemAdapter.refreshRows() }
     }
 
     // ---------------- Remote: MENU key opens options for the focused item ----------------

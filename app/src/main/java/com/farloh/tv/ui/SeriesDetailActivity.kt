@@ -116,7 +116,7 @@ class SeriesDetailActivity : BaseActivity() {
 
     override fun onResume() {
         super.onResume()
-        episodeAdapter.notifyDataSetChanged() // refresh watched bars
+        episodeAdapter.refreshRows() // watched bars (the highlighted episode stays highlighted)
     }
 
     private fun load() {
@@ -253,10 +253,10 @@ class SeriesDetailActivity : BaseActivity() {
         val opts = ArrayList<Pair<String, () -> Unit>>()
         if (keys.isNotEmpty()) {
             opts += "Mark $season as watched" to {
-                store.setWatched(keys, true, pid); episodeAdapter.notifyDataSetChanged(); toast("$season marked as watched")
+                store.setWatched(keys, true, pid); episodeAdapter.refreshRows(); toast("$season marked as watched")
             }
             opts += "Mark $season as unwatched" to {
-                store.setWatched(keys, false, pid); episodeAdapter.notifyDataSetChanged(); toast("$season marked as unwatched")
+                store.setWatched(keys, false, pid); episodeAdapter.refreshRows(); toast("$season marked as unwatched")
             }
         }
         if (store.inHistory(section, seriesId, pid)) opts += "Remove from Recently watched" to {
@@ -283,7 +283,7 @@ class SeriesDetailActivity : BaseActivity() {
 
     private fun downloadEpisodes(eps: List<Episode>) {
         val title = if (eps.size == 1) "$showName ${episodeTitle(eps[0])}" else "$showName – ${seasonLabel(currentSeason)}"
-        DownloadPrompt.start(this, eps.map { remotePlayable(it) }, title) { episodeAdapter.notifyDataSetChanged() }
+        DownloadPrompt.start(this, eps.map { remotePlayable(it) }, title) { episodeAdapter.refreshRows() }
     }
 
     private fun episodeTitle(ep: Episode): String {

@@ -197,7 +197,9 @@ class HomeActivity : BaseActivity() {
         tile.updated.text = Fmt.ago(store.viewPlaylists().map { Catalog.lastUpdated(this, section, it.id) }.filter { it > 0 }.minOrNull() ?: 0L)
         val isBusy = section in busy
         tile.spinner.visibility = if (isBusy) View.VISIBLE else View.GONE
-        tile.refresh.isEnabled = !isBusy
+        // Dimmed, not disabled: a disabled button loses the TV remote's highlight, which then jumps away.
+        // (Pressing it while busy does nothing.)
+        tile.refresh.alpha = if (isBusy) 0.5f else 1f
         if (isBusy) tile.updated.text = "Refreshing…"
     }
 
@@ -241,14 +243,15 @@ class HomeActivity : BaseActivity() {
         todo.forEach { busy.add(it); updateTile(it) }
         val button = findViewById<View>(R.id.refreshAll)
         val spinner = findViewById<View>(R.id.refreshAllProgress)
-        button.visibility = View.INVISIBLE
+        // The button stays (dimmed, under the spinner) so the TV remote's highlight stays on it.
+        button.alpha = 0.3f
         spinner.visibility = View.VISIBLE
         toast("Refreshing Live TV, Movies and TV Shows…")
         lifecycleScope.launch {
             val problems = ArrayList<String>()
             for (section in todo) refreshNow(section).forEach { problems += "${section.title}: $it" }
             spinner.visibility = View.GONE
-            button.visibility = View.VISIBLE
+            button.alpha = 1f
             if (problems.isEmpty()) toast("Everything refreshed ✓") else toast(problems.joinToString("\n"), long = true)
         }
     }
