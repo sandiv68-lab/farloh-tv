@@ -58,7 +58,9 @@ class DownloadsActivity : BaseActivity() {
     private val poll = object : Runnable {
         override fun run() {
             reload()
-            val active = showRecordings || statuses.values.any { it.state == DownloadState.RUNNING || it.state == DownloadState.QUEUED || it.state == DownloadState.PAUSED }
+            val active = showRecordings || statuses.values.any {
+                it.state == DownloadState.RUNNING || it.state == DownloadState.QUEUED || it.state == DownloadState.PAUSED || it.state == DownloadState.WAITING
+            }
             handler.postDelayed(this, if (active) 1500L else 5000L)
         }
     }
@@ -104,6 +106,7 @@ class DownloadsActivity : BaseActivity() {
     private fun reload() {
         if (showRecordings) { reloadRecordings(); return }
         empty.text = "No downloads yet.\n\nOpen a movie and press Download, or hold OK on an episode."
+        Downloads.pump(this) // start what's waiting if a connection is free
         val entries = Downloads.list(this).sortedByDescending { it.added }
         statuses = Downloads.status(this, entries)
         if (entries.map { it.key } == adapter.items.map { it.key }) {
@@ -133,12 +136,17 @@ class DownloadsActivity : BaseActivity() {
                 status.text = if (st.total > 0) "Downloading ${st.percent}% • ${size(st.bytes)} of ${size(st.total)}"
                               else "Downloading • ${size(st.bytes)}"
             }
-            DownloadState.QUEUED -> { bar.visibility = View.VISIBLE; bar.progress = 0; status.text = "Waiting to start…" }
+            DownloadState.QUEUED -> { bar.visibility = View.VISIBLE; bar.progress = 0; status.text = "Starting…" }
+            DownloadState.WAITING -> {
+                bar.visibility = View.GONE
+                status.text = if (e.tries > 0) "Cut off — tries again ${if (e.retryAt > System.currentTimeMillis()) "at " + Fmt.time(this, e.retryAt) else "when a connection is free"}"
+                              else "Waiting for a free connection"
+            }
             DownloadState.PAUSED -> {
                 bar.visibility = View.VISIBLE; bar.progress = st.percent
                 status.text = "Paused (waiting for network or storage) • ${st.percent}%"
             }
-            DownloadState.FAILED -> { bar.visibility = View.GONE; status.text = "Failed — hold OK / long-press to retry" }
+            DownloadState.FAILED -> { bar.visibility = View.GONE; status.text = "Failed — hold OK / long-press to download again" }
             else -> { bar.visibility = View.GONE; status.text = "File missing — hold OK / long-press to download again" }
         }
     }

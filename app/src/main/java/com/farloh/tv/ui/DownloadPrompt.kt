@@ -27,8 +27,10 @@ object DownloadPrompt {
             .create()
         val job = activity.lifecycleScope.launch {
             val sizes: List<Long?> = withContext(Dispatchers.IO) {
-                // A few at a time so the provider isn't flooded with connections.
-                todo.chunked(3).flatMap { chunk ->
+                // Asking the size opens a connection too: only with the connections that are free, so a running
+                // download isn't cut off (none free = sizes unknown).
+                val free = todo.firstOrNull()?.playlistId?.let { Downloads.connectionsFree(activity, it) } ?: 1
+                if (free <= 0) todo.map { null } else todo.chunked(free.coerceAtMost(3)).flatMap { chunk ->
                     coroutineScope { chunk.map { p -> async { Net.contentLength(p.url) } }.awaitAll() }
                 }
             }
@@ -69,11 +71,14 @@ object DownloadPrompt {
                     val err = Downloads.start(activity, p)
                     if (err == null) started++ else lastError = err
                 }
+                val waiting = todo.count { Downloads.find(activity, it.resumeKey)?.waiting == true }
                 activity.toast(
                     when {
-                        started == 1 -> "Downloading. See progress in Downloads."
-                        started > 1 -> "Downloading $started episodes. See progress in Downloads."
-                        else -> lastError ?: "Couldn't start the download."
+                        started == 0 -> lastError ?: "Couldn't start the download."
+                        waiting == 0 -> if (started == 1) "Downloading. See progress in Downloads." else "Downloading $started episodes. See progress in Downloads."
+                        waiting == started -> "Added to Downloads. It starts when a connection is free" +
+                            (if (started > 1) " ($started waiting)." else ".")
+                        else -> "Downloading ${started - waiting}; $waiting waiting for a free connection. See Downloads."
                     }, long = true
                 )
                 onStarted()

@@ -186,6 +186,10 @@ class Store private constructor(context: Context) {
         get() = prefs.getString(k("user_info"), null)?.let { runCatching { JSONObject(it) }.getOrNull() }
         set(value) = prefs.edit().putString(k("user_info"), value?.toString()).apply()
 
+    /** How many connections a subscription allows at once (from its details), null if not known. */
+    fun maxConnections(pid: String?): Int? = prefs.getString(k("user_info", pid), null)
+        ?.let { runCatching { JSONObject(it).optString("max_connections").toIntOrNull() }.getOrNull() }?.takeIf { it > 0 }
+
     var initialLoadDone: Boolean
         get() = prefs.getBoolean(k("initial_load_done"), false)
         set(value) = prefs.edit().putBoolean(k("initial_load_done"), value).apply()

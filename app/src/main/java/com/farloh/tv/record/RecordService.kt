@@ -62,6 +62,9 @@ class RecordService : Service() {
         /** The recording being made of this channel right now, if any. */
         fun activeFor(channelId: String): RecFile? = active.values.map { it.file }.firstOrNull { it.channelId == channelId && it.state == "recording" }
 
+        /** Recordings running now on a subscription (each uses one of its connections). */
+        fun runningFor(playlistId: String) = active.values.count { it.file.playlistId == playlistId && it.file.state == "recording" }
+
         fun isRecording(channelId: String) = active.values.any { it.file.channelId == channelId && it.file.state == "recording" }
 
         private fun channel(ctx: Context) {
@@ -153,6 +156,8 @@ class RecordService : Service() {
                         end = if (ok) minOf(System.currentTimeMillis(), end) else end, notes = notes.joinToString(" • ")))
                     if (!ok) notifyProblem(this@RecordService, "Recording failed: ${s.title}", notes.joinToString(" • ").ifBlank { "Nothing was recorded." })
                     active.remove(entry.file.id)
+                    // Its connection is free again: a waiting download may start.
+                    runCatching { com.farloh.tv.data.Downloads.pump(this@RecordService) }
                     withContext(Dispatchers.Main) {
                         updateNotification()
                         finishIfIdle()

@@ -91,6 +91,12 @@
         <!-- Recordings -->
         <service android:name=".record.RecordService" android:exported="false" android:foregroundServiceType="dataSync" />
         <receiver android:name=".record.RecordAlarmReceiver" android:exported="false" />
+        <!-- A download finished: start the next one waiting for a connection. (Sent by Android's download service.) -->
+        <receiver android:name=".data.DownloadDoneReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.DOWNLOAD_COMPLETE" />
+            </intent-filter>
+        </receiver>
         <receiver android:name=".record.RecordBootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

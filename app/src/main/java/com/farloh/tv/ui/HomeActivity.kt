@@ -85,6 +85,8 @@ class HomeActivity : BaseActivity() {
         showHeader()
         Section.values().forEach { updateTile(it) }
         updateBell()
+        // Downloads waiting for a connection (e.g. after the device restarted).
+        lifecycleScope.launch(kotlinx.coroutines.Dispatchers.IO) { runCatching { com.farloh.tv.data.Downloads.pump(applicationContext) } }
         checkNews(force = false)
         handler.removeCallbacks(newsTick)
         handler.postDelayed(newsTick, 3 * 3600_000L)

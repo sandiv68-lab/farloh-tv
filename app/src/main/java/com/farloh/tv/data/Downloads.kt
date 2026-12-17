@@ -27,18 +27,36 @@ data class DownloadEntry(
     val tmdbId: String?,
     val season: Int?,
     val episode: Int?,
+    /** On the waiting list: starts when one of the subscription's connections is free. */
+    val waiting: Boolean = false,
+    /** Times it was cut off / failed and put back on the waiting list. */
+    val tries: Int = 0,
+    /** Waiting after a failure: not before this time. */
+    val retryAt: Long = 0,
 ) {
     val fileName: String get() = "${kind.name.lowercase()}_${streamId}.${ext.ifBlank { "mp4" }}"
 }
 
-enum class DownloadState { QUEUED, RUNNING, PAUSED, DONE, FAILED, MISSING }
+enum class DownloadState { WAITING, QUEUED, RUNNING, PAUSED, DONE, FAILED, MISSING }
 
 class DownloadStatus(val state: DownloadState, val bytes: Long, val total: Long, val reason: Int) {
     val percent: Int get() = if (total > 0) ((bytes * 100) / total).toInt().coerceIn(0, 100) else 0
 }
 
-/** Offline downloads using Android's DownloadManager (works in the background, resumes after network drops). */
+/**
+ * Offline downloads using Android's DownloadManager (works in the background, resumes after network drops).
+ *
+ * Each download uses one of the subscription's connections, like watching does, and the provider cuts the
+ * oldest connection when there are too many. So only as many run at once as the subscription allows (minus
+ * any recording running on it); the rest wait and start by themselves when one finishes. One that gets cut
+ * off anyway (e.g. someone started watching) goes back on the waiting list and is tried again later.
+ */
 object Downloads {
+
+    /** A download cut off / failed this many times stays Failed (until "Download again"). */
+    private const val MAX_TRIES = 3
+    /** Wait before trying a cut-off download again: 5, then 15, then 30 minutes. */
+    private val RETRY_DELAY_MIN = listOf(5L, 15L, 30L)
 
     private fun listFile(ctx: Context) = File(ctx.filesDir, "downloads.json")
 
@@ -73,6 +91,9 @@ object Downloads {
                     tmdbId = o.optString("tmdb").ifBlank { null },
                     season = if (o.has("season")) o.optInt("season") else null,
                     episode = if (o.has("episode")) o.optInt("episode") else null,
+                    waiting = o.optBoolean("waiting"),
+                    tries = o.optInt("tries"),
+                    retryAt = o.optLong("retryAt"),
                 )
             }
         } catch (e: Exception) {
@@ -89,6 +110,9 @@ object Downloads {
                 .put("playlist", e.playlistId).put("dm", e.dmId).put("added", e.added).put("tmdb", e.tmdbId ?: "")
             e.season?.let { o.put("season", it) }
             e.episode?.let { o.put("episode", it) }
+            if (e.waiting) o.put("waiting", true)
+            if (e.tries > 0) o.put("tries", e.tries)
+            if (e.retryAt > 0) o.put("retryAt", e.retryAt)
             arr.put(o)
         }
         listFile(ctx).writeText(arr.toString())
@@ -96,7 +120,7 @@ object Downloads {
 
     fun find(ctx: Context, key: String): DownloadEntry? = list(ctx).firstOrNull { it.key == key }
 
-    /** Starts a download. Returns null on success or an error message. */
+    /** Adds a download: it starts now if a connection is free, else it waits. Returns null on success or an error message. */
     fun start(ctx: Context, p: Playable): String? {
         if (p.kind == Kind.LIVE) return "Live channels can't be downloaded."
         if (find(ctx, p.resumeKey) != null) return "Already in Downloads."
@@ -106,13 +130,72 @@ object Downloads {
         val entry = DownloadEntry(
             key = p.resumeKey, kind = p.kind, streamId = p.id, title = p.title, showTitle = p.subtitle,
             image = p.logo, ext = ext, playlistId = playlist.id, dmId = -1, added = System.currentTimeMillis(),
-            tmdbId = p.tmdbId, season = p.season, episode = p.episode,
+            tmdbId = p.tmdbId, season = p.season, episode = p.episode, waiting = true,
         )
-        val folder = folder(ctx) ?: return "No storage available for downloads on this device."
+        folder(ctx) ?: return "No storage available for downloads on this device."
         if (freeSpace(ctx) < 500L * 1024 * 1024) return "Not enough free space (less than 500 MB left)."
-        val id = enqueue(ctx, entry, p.url, folder) ?: return "This device's download service is turned off or missing."
-        save(ctx, list(ctx) + entry.copy(dmId = id))
+        if (ctx.getSystemService(Context.DOWNLOAD_SERVICE) !is DownloadManager) return "This device's download service is turned off or missing."
+        save(ctx, list(ctx) + entry)
+        pump(ctx)
         return null
+    }
+
+    /** How many downloads of this subscription may run at once now: its connections minus running recordings. */
+    fun connectionsFree(ctx: Context, playlistId: String): Int {
+        val max = Store.get(ctx).maxConnections(playlistId) ?: 1
+        val recording = com.farloh.tv.record.RecordService.runningFor(playlistId)
+        val all = list(ctx).filter { it.playlistId == playlistId }
+        val st = dmStatus(ctx, all)
+        val running = all.count { !it.waiting && st[it.key]?.state.let { s -> s == DownloadState.QUEUED || s == DownloadState.RUNNING || s == DownloadState.PAUSED } }
+        return (max - recording - running).coerceAtLeast(0)
+    }
+
+    /**
+     * Starts waiting downloads while their subscription has a connection free, and puts cut-off ones back on
+     * the waiting list. Called when a download is added, finishes or is deleted, when a recording ends, and
+     * while the Downloads screen is open.
+     */
+    @Synchronized
+    fun pump(ctx: Context) {
+        val all = list(ctx).toMutableList()
+        if (all.isEmpty()) return
+        val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return
+        val st = dmStatus(ctx, all)
+        val now = System.currentTimeMillis()
+        var changed = false
+        // Cut off / failed: back on the waiting list for a later try.
+        for (i in all.indices) {
+            val e = all[i]
+            if (e.waiting || st[e.key]?.state != DownloadState.FAILED || e.tries >= MAX_TRIES) continue
+            runCatching { dm.remove(e.dmId) }
+            all[i] = e.copy(dmId = -1, waiting = true, tries = e.tries + 1,
+                retryAt = now + RETRY_DELAY_MIN[e.tries.coerceAtMost(RETRY_DELAY_MIN.size - 1)] * 60_000)
+            changed = true
+        }
+        // Start what fits, oldest first, per subscription.
+        val store = Store.get(ctx)
+        for (pid in all.filter { it.waiting }.map { it.playlistId }.distinct()) {
+            val max = store.maxConnections(pid) ?: 1
+            val recording = com.farloh.tv.record.RecordService.runningFor(pid)
+            val running = all.count { it.playlistId == pid && !it.waiting &&
+                st[it.key]?.state.let { s -> s == DownloadState.QUEUED || s == DownloadState.RUNNING || s == DownloadState.PAUSED } }
+            var free = max - recording - running
+            if (free <= 0) continue
+            val acc = store.playlists().firstOrNull { it.id == pid }?.account ?: continue
+            val folder = folder(ctx) ?: return
+            for (e in all.filter { it.playlistId == pid && it.waiting && it.retryAt <= now }.sortedBy { it.added }) {
+                if (free <= 0) break
+                val url = if (e.kind == Kind.EPISODE) acc.episodeUrl(e.streamId, e.ext) else acc.movieUrl(e.streamId, e.ext)
+                val id = enqueue(ctx, e, url, folder) ?: continue
+                val i = all.indexOfFirst { it.key == e.key }
+                all[i] = e.copy(dmId = id, waiting = false, retryAt = 0)
+                free--
+                changed = true
+            }
+        }
+        if (changed) save(ctx, all)
+        // Something waiting for a later try: come back then even if the app is closed.
+        all.filter { it.waiting && it.retryAt > now }.minOfOrNull { it.retryAt }?.let { DownloadPumpWorker.schedule(ctx, it - now) }
     }
 
     private fun enqueue(ctx: Context, e: DownloadEntry, url: String, folder: File): Long? {
@@ -129,16 +212,15 @@ object Downloads {
         return try { dm.enqueue(request) } catch (ex: Exception) { null }
     }
 
-    /** Restarts a failed download using the playlist's current login. */
+    /** Downloads a failed one again (from the start), using the playlist's current login, as soon as a connection is free. */
     fun retry(ctx: Context, e: DownloadEntry): String? {
         val store = Store.get(ctx)
-        val acc = store.playlists().firstOrNull { it.id == e.playlistId }?.account ?: store.account
-            ?: return "The playlist for this download was removed."
-        val url = if (e.kind == Kind.EPISODE) acc.episodeUrl(e.streamId, e.ext) else acc.movieUrl(e.streamId, e.ext)
+        store.playlists().firstOrNull { it.id == e.playlistId } ?: return "The playlist for this download was removed."
+        folder(ctx) ?: return "No storage available."
         (ctx.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager)?.let { dm -> runCatching { dm.remove(e.dmId) } }
-        val folder = folder(ctx) ?: return "No storage available."
-        val id = enqueue(ctx, e, url, folder) ?: return "This device's download service is turned off or missing."
-        save(ctx, list(ctx).map { if (it.key == e.key) it.copy(dmId = id) else it })
+            ?: return "This device's download service is turned off or missing."
+        save(ctx, list(ctx).map { if (it.key == e.key) it.copy(dmId = -1, waiting = true, tries = 0, retryAt = 0) else it })
+        pump(ctx)
         return null
     }
 
@@ -147,12 +229,27 @@ object Downloads {
         file(ctx, e)?.delete()
         File(ctx.filesDir, "subs/${e.key}.srt").delete()
         save(ctx, list(ctx).filter { it.key != e.key })
+        pump(ctx) // a connection may be free now
     }
 
     fun status(ctx: Context, entries: List<DownloadEntry>): Map<String, DownloadStatus> {
         val out = HashMap<String, DownloadStatus>()
+        for (e in entries) if (e.waiting) out[e.key] = DownloadStatus(DownloadState.WAITING, 0, 0, 0)
+        out.putAll(dmStatus(ctx, entries.filter { !it.waiting }))
+        for (e in entries) {
+            if (out.containsKey(e.key)) continue
+            val f = file(ctx, e)
+            out[e.key] = if (f != null && f.exists() && f.length() > 0) DownloadStatus(DownloadState.DONE, f.length(), f.length(), 0)
+                         else DownloadStatus(DownloadState.MISSING, 0, 0, 0)
+        }
+        return out
+    }
+
+    /** What Android's download service says about these downloads (those it knows). */
+    private fun dmStatus(ctx: Context, entries: List<DownloadEntry>): Map<String, DownloadStatus> {
+        val out = HashMap<String, DownloadStatus>()
         val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
-        val byDm = entries.filter { it.dmId >= 0 }.associateBy { it.dmId }
+        val byDm = entries.filter { it.dmId >= 0 && !it.waiting }.associateBy { it.dmId }
         if (dm != null && byDm.isNotEmpty()) {
             try {
                 dm.query(DownloadManager.Query().setFilterById(*byDm.keys.toLongArray()))?.use { c ->
@@ -174,14 +271,8 @@ object Downloads {
                     }
                 }
             } catch (ex: Exception) {
-                // fall through to file checks
+                // the caller falls back to checking the files
             }
-        }
-        for (e in entries) {
-            if (out.containsKey(e.key)) continue
-            val f = file(ctx, e)
-            out[e.key] = if (f != null && f.exists() && f.length() > 0) DownloadStatus(DownloadState.DONE, f.length(), f.length(), 0)
-                         else DownloadStatus(DownloadState.MISSING, 0, 0, 0)
         }
         return out
     }
@@ -195,5 +286,35 @@ object Downloads {
             subtitle = e.showTitle, searchTitle = e.showTitle ?: e.title, tmdbId = e.tmdbId,
             season = e.season, episode = e.episode, ext = e.ext, playlistId = e.playlistId.ifEmpty { null },
         )
+    }
+}
+
+/** Android tells the app a download finished (or failed): start the next waiting one. */
+class DownloadDoneReceiver : android.content.BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: android.content.Intent) {
+        val app = context.applicationContext
+        val done = goAsync()
+        Thread {
+            try { Downloads.pump(app) } catch (e: Exception) { } finally { done.finish() }
+        }.start()
+    }
+}
+
+/** Comes back later to try a cut-off download again, even if the app isn't open. */
+class DownloadPumpWorker(ctx: Context, params: androidx.work.WorkerParameters) : androidx.work.Worker(ctx, params) {
+    override fun doWork(): Result {
+        Downloads.pump(applicationContext)
+        return Result.success()
+    }
+
+    companion object {
+        fun schedule(ctx: Context, delayMs: Long) {
+            val req = androidx.work.OneTimeWorkRequestBuilder<DownloadPumpWorker>()
+                .setInitialDelay(delayMs.coerceAtLeast(60_000), java.util.concurrent.TimeUnit.MILLISECONDS)
+                .setConstraints(androidx.work.Constraints.Builder().setRequiredNetworkType(androidx.work.NetworkType.CONNECTED).build())
+                .build()
+            androidx.work.WorkManager.getInstance(ctx)
+                .enqueueUniqueWork("download-retry", androidx.work.ExistingWorkPolicy.REPLACE, req)
+        }
     }
 }
