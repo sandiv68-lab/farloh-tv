@@ -259,6 +259,20 @@ class SeriesDetailActivity : BaseActivity() {
                 store.setWatched(keys, false, pid); episodeAdapter.refreshRows(); toast("$season marked as unwatched")
             }
         }
+        // Every episode of every season (the ones the server lists today).
+        val allKeys = info?.episodes?.values?.flatten().orEmpty().map { episodeKey(it) }
+        if ((info?.episodes?.size ?: 0) > 1 && allKeys.isNotEmpty()) {
+            opts += "Mark entire show as watched" to {
+                store.setWatched(allKeys, true, pid); episodeAdapter.refreshRows(); toast("All ${allKeys.size} episodes marked as watched")
+            }
+            opts += "Mark entire show as unwatched" to {
+                Dialogs.confirm(this, "Mark entire show as unwatched?",
+                    "This clears the progress of all ${allKeys.size} episodes in every season, including ones you're part-way through.",
+                    "Mark as unwatched") {
+                    store.setWatched(allKeys, false, pid); episodeAdapter.refreshRows(); toast("All ${allKeys.size} episodes marked as unwatched")
+                }
+            }
+        }
         if (store.inHistory(section, seriesId, pid)) opts += "Remove from Recently watched" to {
             store.removeWatched(section, seriesId, pid); toast("Removed from Recently watched")
         }
