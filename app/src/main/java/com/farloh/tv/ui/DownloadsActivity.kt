@@ -144,7 +144,7 @@ class DownloadsActivity : BaseActivity() {
             }
             DownloadState.PAUSED -> {
                 bar.visibility = View.VISIBLE; bar.progress = st.percent
-                status.text = "Paused (waiting for network or storage) • ${st.percent}%"
+                status.text = "Paused (waiting for network) • ${st.percent}% — restarts by itself if stuck"
             }
             DownloadState.FAILED -> { bar.visibility = View.GONE; status.text = "Failed — hold OK / long-press to download again" }
             else -> { bar.visibility = View.GONE; status.text = "File missing — hold OK / long-press to download again" }
@@ -170,6 +170,15 @@ class DownloadsActivity : BaseActivity() {
                 Downloads.playable(this, e)?.let { Launcher.play(this, listOf(it), 0, external = true) }
                 Unit
             }
+        }
+        val st = statuses[e.key]?.state
+        if (st == DownloadState.RUNNING || st == DownloadState.PAUSED || st == DownloadState.QUEUED) {
+            opts += "Restart now (starts again from the beginning)" to {
+                Downloads.restartNow(this, e); toast("Restarting ${e.title}"); reload()
+            }
+        }
+        if (st == DownloadState.WAITING && e.tries > 0) opts += "Try now" to {
+            Downloads.restartNow(this, e); toast("Trying ${e.title} again"); reload()
         }
         if (failed) opts += "Download again" to {
             val err = Downloads.retry(this, e)

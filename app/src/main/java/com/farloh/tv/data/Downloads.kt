@@ -57,6 +57,11 @@ object Downloads {
     private const val MAX_TRIES = 3
     /** Wait before trying a cut-off download again: 5, then 15, then 30 minutes. */
     private val RETRY_DELAY_MIN = listOf(5L, 15L, 30L)
+    /** A download that hasn't moved for this long while the internet works is stuck: start it again. */
+    private const val STUCK_MS = 3 * 60_000L
+
+    /** Last size seen per download and since when (to spot stuck ones). */
+    private val lastSeen = HashMap<String, Pair<Long, Long>>()
 
     private fun listFile(ctx: Context) = File(ctx.filesDir, "downloads.json")
 
@@ -172,6 +177,24 @@ object Downloads {
                 retryAt = now + RETRY_DELAY_MIN[e.tries.coerceAtMost(RETRY_DELAY_MIN.size - 1)] * 60_000)
             changed = true
         }
+        // Stuck: no progress for 3 minutes while the internet works (Android's download service can wait a long
+        // time after a drop). It can't continue from where it was, so it starts again from the beginning.
+        val online = isOnline(ctx)
+        for (i in all.indices) {
+            val e = all[i]
+            val s = st[e.key]
+            val active = !e.waiting && s != null &&
+                (s.state == DownloadState.RUNNING || s.state == DownloadState.PAUSED || s.state == DownloadState.QUEUED)
+            if (!active) { lastSeen.remove(e.key); continue }
+            val seen = lastSeen[e.key]
+            if (seen == null || seen.first != s!!.bytes) { lastSeen[e.key] = s!!.bytes to now; continue }
+            if (!online || now - seen.second < STUCK_MS) continue
+            lastSeen.remove(e.key)
+            runCatching { dm.remove(e.dmId) }
+            // A minute's pause first: the provider may still count the dead connection for a little while.
+            all[i] = e.copy(dmId = -1, waiting = true, tries = e.tries + 1, retryAt = now + 60_000)
+            changed = true
+        }
         // Start what fits, oldest first, per subscription.
         val store = Store.get(ctx)
         for (pid in all.filter { it.waiting }.map { it.playlistId }.distinct()) {
@@ -194,9 +217,31 @@ object Downloads {
             }
         }
         if (changed) save(ctx, all)
-        // Something waiting for a later try: come back then even if the app is closed.
-        all.filter { it.waiting && it.retryAt > now }.minOfOrNull { it.retryAt }?.let { DownloadPumpWorker.schedule(ctx, it - now) }
+        // Something waiting for a later try: come back then even if the app is closed. While downloads run,
+        // check every few minutes that they're still moving.
+        val retry = all.filter { it.waiting && it.retryAt > now }.minOfOrNull { it.retryAt }?.let { it - now }
+        val check = if (all.any { !it.waiting && it.dmId >= 0 && st[it.key]?.state != DownloadState.DONE && st[it.key] != null }) STUCK_MS + 30_000 else null
+        listOfNotNull(retry, check).minOrNull()?.let { DownloadPumpWorker.schedule(ctx, it) }
     }
+
+    /** Restart now: start it again from the beginning, as soon as a connection is free (waiting ones: try now). */
+    fun restartNow(ctx: Context, e: DownloadEntry) {
+        if (!e.waiting) (ctx.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager)?.let { dm -> runCatching { dm.remove(e.dmId) } }
+        save(ctx, list(ctx).map { if (it.key == e.key) it.copy(dmId = -1, waiting = true, tries = 0, retryAt = 0) else it })
+        lastSeen.remove(e.key)
+        pump(ctx)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isOnline(ctx: Context): Boolean = runCatching {
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        if (android.os.Build.VERSION.SDK_INT >= 23) {
+            cm.getNetworkCapabilities(cm.activeNetwork)?.let {
+                it.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    it.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            } ?: false
+        } else cm.activeNetworkInfo?.isConnected == true
+    }.getOrDefault(false)
 
     private fun enqueue(ctx: Context, e: DownloadEntry, url: String, folder: File): Long? {
         val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return null
