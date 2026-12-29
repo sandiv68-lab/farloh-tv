@@ -99,6 +99,12 @@ object Updater {
                             }
                         }
                     }
+                    // Only ever offer Farloh TV itself. (Android then refuses it unless it has the same signing key.)
+                    val name = activity.packageManager.getPackageArchiveInfo(dest.path, 0)?.packageName
+                    if (name != null && name != activity.packageName) {
+                        dest.delete()
+                        throw IOException("The downloaded file isn't Farloh TV, so it wasn't installed.")
+                    }
                     dest
                 }
                 dialog.dismiss()
@@ -113,9 +119,9 @@ object Updater {
         }
     }
 
-    /** The sheet's Link if it points to an .apk, otherwise the matching file on GitHub Releases. */
+    /** The sheet's Link if it's a secure (https) link to an .apk, otherwise the matching file on GitHub Releases. */
     private fun apkUrl(update: Feed.Message): String {
-        if (update.link.substringBefore('?').endsWith(".apk", true)) return update.link
+        if (update.link.startsWith("https://", true) && update.link.substringBefore('?').endsWith(".apk", true)) return update.link
         val wanted = "FarlohTV-v${update.version.trim().removePrefix("v")}.apk"
         val json = Net.getString("https://api.github.com/repos/$REPO/releases?per_page=50")
         val releases = JSONArray(json)

@@ -60,8 +60,15 @@ object Downloads {
     /** A download that hasn't moved for this long while the internet works is stuck: start it again. */
     private const val STUCK_MS = 3 * 60_000L
 
-    /** Last size seen per download and since when (to spot stuck ones). */
-    private val lastSeen = HashMap<String, Pair<Long, Long>>()
+    /** The app looked away (closed) for longer than this: it doesn't know if the internet was there meanwhile. */
+    private const val GAP_MS = 30_000L
+
+    /** Size last seen of a download, since when it hasn't changed, and whether that was already double-checked. */
+    private class Seen(val bytes: Long, val since: Long, val checkedAgain: Boolean)
+    private val lastSeen = HashMap<String, Seen>()
+    private var lastPump = 0L
+    /** When the next background check is due (so it isn't set again on every look). */
+    private var nextCheck = 0L
 
     private fun listFile(ctx: Context) = File(ctx.filesDir, "downloads.json")
 
@@ -126,6 +133,7 @@ object Downloads {
     fun find(ctx: Context, key: String): DownloadEntry? = list(ctx).firstOrNull { it.key == key }
 
     /** Adds a download: it starts now if a connection is free, else it waits. Returns null on success or an error message. */
+    @Synchronized
     fun start(ctx: Context, p: Playable): String? {
         if (p.kind == Kind.LIVE) return "Live channels can't be downloaded."
         if (find(ctx, p.resumeKey) != null) return "Already in Downloads."
@@ -180,6 +188,8 @@ object Downloads {
         // Stuck: no progress for 3 minutes while the internet works (Android's download service can wait a long
         // time after a drop). It can't continue from where it was, so it starts again from the beginning.
         val online = isOnline(ctx)
+        val gap = now - lastPump > GAP_MS
+        lastPump = now
         for (i in all.indices) {
             val e = all[i]
             val s = st[e.key]
@@ -187,13 +197,18 @@ object Downloads {
                 (s.state == DownloadState.RUNNING || s.state == DownloadState.PAUSED || s.state == DownloadState.QUEUED)
             if (!active) { lastSeen.remove(e.key); continue }
             val seen = lastSeen[e.key]
-            if (seen == null || seen.first != s!!.bytes) { lastSeen[e.key] = s!!.bytes to now; continue }
-            if (!online || now - seen.second < STUCK_MS) continue
+            // Moving, or no internet: nothing wrong with it. It gets the full 3 minutes once the internet is back.
+            if (seen == null || seen.bytes != s!!.bytes || !online) { lastSeen[e.key] = Seen(s!!.bytes, now, false); continue }
+            if (now - seen.since < STUCK_MS) continue
+            // Not watched all that time (app closed): the internet may only just be back, so give it 3 more minutes.
+            if (gap && !seen.checkedAgain) { lastSeen[e.key] = Seen(seen.bytes, now, true); continue }
             lastSeen.remove(e.key)
             runCatching { dm.remove(e.dmId) }
+            changed = true
+            // Stuck again and again: stop (Failed), so it doesn't use up data and hold up the others for ever.
+            if (e.tries >= MAX_TRIES) { all[i] = e.copy(dmId = -1); continue }
             // A minute's pause first: the provider may still count the dead connection for a little while.
             all[i] = e.copy(dmId = -1, waiting = true, tries = e.tries + 1, retryAt = now + 60_000)
-            changed = true
         }
         // Start what fits, oldest first, per subscription.
         val store = Store.get(ctx)
@@ -205,7 +220,7 @@ object Downloads {
             var free = max - recording - running
             if (free <= 0) continue
             val acc = store.playlists().firstOrNull { it.id == pid }?.account ?: continue
-            val folder = folder(ctx) ?: return
+            val folder = folder(ctx) ?: break
             for (e in all.filter { it.playlistId == pid && it.waiting && it.retryAt <= now }.sortedBy { it.added }) {
                 if (free <= 0) break
                 val url = if (e.kind == Kind.EPISODE) acc.episodeUrl(e.streamId, e.ext) else acc.movieUrl(e.streamId, e.ext)
@@ -221,10 +236,16 @@ object Downloads {
         // check every few minutes that they're still moving.
         val retry = all.filter { it.waiting && it.retryAt > now }.minOfOrNull { it.retryAt }?.let { it - now }
         val check = if (all.any { !it.waiting && it.dmId >= 0 && st[it.key]?.state != DownloadState.DONE && st[it.key] != null }) STUCK_MS + 30_000 else null
-        listOfNotNull(retry, check).minOrNull()?.let { DownloadPumpWorker.schedule(ctx, it) }
+        listOfNotNull(retry, check).minOrNull()?.let { wait ->
+            if (nextCheck <= now || nextCheck > now + wait) {
+                nextCheck = now + wait.coerceAtLeast(60_000)
+                DownloadPumpWorker.schedule(ctx, wait)
+            }
+        }
     }
 
     /** Restart now: start it again from the beginning, as soon as a connection is free (waiting ones: try now). */
+    @Synchronized
     fun restartNow(ctx: Context, e: DownloadEntry) {
         if (!e.waiting) (ctx.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager)?.let { dm -> runCatching { dm.remove(e.dmId) } }
         save(ctx, list(ctx).map { if (it.key == e.key) it.copy(dmId = -1, waiting = true, tries = 0, retryAt = 0) else it })
@@ -258,6 +279,7 @@ object Downloads {
     }
 
     /** Downloads a failed one again (from the start), using the playlist's current login, as soon as a connection is free. */
+    @Synchronized
     fun retry(ctx: Context, e: DownloadEntry): String? {
         val store = Store.get(ctx)
         store.playlists().firstOrNull { it.id == e.playlistId } ?: return "The playlist for this download was removed."
@@ -269,6 +291,7 @@ object Downloads {
         return null
     }
 
+    @Synchronized
     fun delete(ctx: Context, e: DownloadEntry) {
         (ctx.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager)?.let { dm -> runCatching { dm.remove(e.dmId) } }
         file(ctx, e)?.delete()
@@ -283,6 +306,7 @@ object Downloads {
         out.putAll(dmStatus(ctx, entries.filter { !it.waiting }))
         for (e in entries) {
             if (out.containsKey(e.key)) continue
+            if (e.dmId < 0 && e.tries >= MAX_TRIES) { out[e.key] = DownloadStatus(DownloadState.FAILED, 0, 0, 0); continue }
             val f = file(ctx, e)
             out[e.key] = if (f != null && f.exists() && f.length() > 0) DownloadStatus(DownloadState.DONE, f.length(), f.length(), 0)
                          else DownloadStatus(DownloadState.MISSING, 0, 0, 0)

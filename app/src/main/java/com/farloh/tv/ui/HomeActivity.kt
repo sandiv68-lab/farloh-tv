@@ -243,17 +243,11 @@ class HomeActivity : BaseActivity() {
         val todo = Section.values().filter { it !in busy }
         if (todo.isEmpty()) return
         todo.forEach { busy.add(it); updateTile(it) }
-        val button = findViewById<View>(R.id.refreshAll)
-        val spinner = findViewById<View>(R.id.refreshAllProgress)
-        // The button stays (dimmed, under the spinner) so the TV remote's highlight stays on it.
-        button.alpha = 0.3f
-        spinner.visibility = View.VISIBLE
+        // The button stays as it is (so the TV remote's highlight stays on it); each tile shows its own progress.
         toast("Refreshing Live TV, Movies and TV Shows…")
         lifecycleScope.launch {
             val problems = ArrayList<String>()
             for (section in todo) refreshNow(section).forEach { problems += "${section.title}: $it" }
-            spinner.visibility = View.GONE
-            button.alpha = 1f
             if (problems.isEmpty()) toast("Everything refreshed ✓") else toast(problems.joinToString("\n"), long = true)
         }
     }
