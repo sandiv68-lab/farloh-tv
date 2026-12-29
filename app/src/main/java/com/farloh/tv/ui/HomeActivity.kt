@@ -203,6 +203,13 @@ class HomeActivity : BaseActivity() {
         // (Pressing it while busy does nothing.)
         tile.refresh.alpha = if (isBusy) 0.5f else 1f
         if (isBusy) tile.updated.text = "Refreshing…"
+        // Refresh all: dimmed and not pressable until every refresh has finished. It stays focusable, so the
+        // TV remote's highlight doesn't jump away.
+        findViewById<View>(R.id.refreshAll).apply {
+            isFocusable = true
+            isClickable = busy.isEmpty()
+            alpha = if (busy.isEmpty()) 1f else 0.5f
+        }
     }
 
     private fun open(section: Section) {
@@ -240,10 +247,10 @@ class HomeActivity : BaseActivity() {
 
     /** Refresh all: Live TV, Movies and TV Shows (every playlist in the combined view), one after another. */
     private fun refreshAll() {
-        val todo = Section.values().filter { it !in busy }
-        if (todo.isEmpty()) return
+        if (busy.isNotEmpty()) return // something is still refreshing
+        val todo = Section.values().toList()
         todo.forEach { busy.add(it); updateTile(it) }
-        // The button stays as it is (so the TV remote's highlight stays on it); each tile shows its own progress.
+        // Each tile shows its own progress; the button is dimmed meanwhile (see updateTile).
         toast("Refreshing Live TV, Movies and TV Shows…")
         lifecycleScope.launch {
             val problems = ArrayList<String>()
