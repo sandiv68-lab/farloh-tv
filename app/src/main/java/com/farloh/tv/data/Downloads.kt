@@ -281,7 +281,8 @@ object Downloads {
 
     /** Restart now: start it again from the beginning, as soon as a connection is free (waiting ones: try now). */
     @Synchronized
-    fun restartNow(ctx: Context, e: DownloadEntry) {
+    fun restartNow(ctx: Context, entry: DownloadEntry) {
+        val e = find(ctx, entry.key) ?: return // as it is now: it may have started since the menu was opened
         if (!e.waiting) (ctx.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager)?.let { dm -> runCatching { dm.remove(e.dmId) } }
         save(ctx, list(ctx).map { if (it.key == e.key) it.copy(dmId = -1, waiting = true, tries = 0, retryAt = 0) else it })
         lastSeen.remove(e.key)
@@ -314,7 +315,8 @@ object Downloads {
 
     /** Downloads a failed one again (from the start), using the playlist's current login, as soon as a connection is free. */
     @Synchronized
-    fun retry(ctx: Context, e: DownloadEntry): String? {
+    fun retry(ctx: Context, entry: DownloadEntry): String? {
+        val e = find(ctx, entry.key) ?: return "It's no longer in Downloads."
         val store = Store.get(ctx)
         store.playlists().firstOrNull { it.id == e.playlistId } ?: return "The playlist for this download was removed."
         folder(ctx) ?: return "No storage available."
@@ -326,7 +328,8 @@ object Downloads {
     }
 
     @Synchronized
-    fun delete(ctx: Context, e: DownloadEntry) {
+    fun delete(ctx: Context, entry: DownloadEntry) {
+        val e = find(ctx, entry.key) ?: return // as it is now: it may have started since the menu was opened
         (ctx.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager)?.let { dm -> runCatching { dm.remove(e.dmId) } }
         file(ctx, e)?.delete()
         File(ctx.filesDir, "subs/${e.key}.srt").delete()
