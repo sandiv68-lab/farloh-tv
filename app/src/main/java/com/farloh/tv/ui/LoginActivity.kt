@@ -150,7 +150,7 @@ class LoginActivity : BaseActivity() {
                         store.updatePlaylist(edit.id, name = name, account = account)
                         if (changed) { Catalog.deleteFor(this@LoginActivity, edit.id); store.resetLoaded(edit.id) }
                         val wasActive = edit.id == store.activePlaylist?.id
-                        if (wasActive) store.userInfo = result.userInfo
+                        store.setUserInfo(edit.id, result.userInfo)
                         Catalog.clearMemory()
                         Xtream.clearCache()
                         toast("${name} saved")

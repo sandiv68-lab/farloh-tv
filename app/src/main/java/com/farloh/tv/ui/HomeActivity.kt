@@ -226,7 +226,19 @@ class HomeActivity : BaseActivity() {
             val errors = refreshNow(section)
             if (errors.isNotEmpty()) toast("${section.title}: " + errors.joinToString("\n"), long = true)
             else if (!quiet) toast("${section.title} refreshed")
+            updateAccounts()
         }
+    }
+
+    /** Expiry date and number of connections (used by the downloads' waiting list) as the server has them now. */
+    private suspend fun updateAccounts() {
+        for (pl in store.viewPlaylists()) {
+            val info = try { Xtream.login(pl.account) }
+                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (e: Exception) { null } // keep what we have
+            if (info?.ok == true && info.userInfo != null) store.setUserInfo(pl.id, info.userInfo)
+        }
+        showHeader()
     }
 
     /** Refreshes one section for every playlist on screen; returns the problems (if any). Clears its "busy" mark. */
@@ -256,6 +268,7 @@ class HomeActivity : BaseActivity() {
             val problems = ArrayList<String>()
             for (section in todo) refreshNow(section).forEach { problems += "${section.title}: $it" }
             if (problems.isEmpty()) toast("Everything refreshed ✓") else toast(problems.joinToString("\n"), long = true)
+            updateAccounts()
         }
     }
 

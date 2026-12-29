@@ -78,7 +78,9 @@ object Updater {
                     val url = apkUrl(update)
                     val dir = File(activity.cacheDir, "updates").apply { deleteRecursively(); mkdirs() }
                     val dest = File(dir, "FarlohTV-v${update.version}.apk")
-                    Net.client.newCall(Request.Builder().url(url).build()).execute().use { res ->
+                    // Never forwarded from a secure to an unsecured address.
+                    val secure = Net.client.newBuilder().followSslRedirects(false).build()
+                    secure.newCall(Request.Builder().url(url).build()).execute().use { res ->
                         if (!res.isSuccessful) throw HttpError(res.code)
                         val body = res.body ?: throw IOException("Empty download")
                         val total = body.contentLength()

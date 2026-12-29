@@ -33,8 +33,10 @@ data class DownloadEntry(
     val tries: Int = 0,
     /** Waiting after a failure: not before this time. */
     val retryAt: Long = 0,
+    /** Different for every attempt, so an old attempt still shutting down can't delete the new one's file. */
+    val fileTag: String = "",
 ) {
-    val fileName: String get() = "${kind.name.lowercase()}_${streamId}.${ext.ifBlank { "mp4" }}"
+    val fileName: String get() = "${kind.name.lowercase()}_$streamId${if (fileTag.isEmpty()) "" else "_$fileTag"}.${ext.ifBlank { "mp4" }}"
 }
 
 enum class DownloadState { WAITING, QUEUED, RUNNING, PAUSED, DONE, FAILED, MISSING }
@@ -66,7 +68,29 @@ object Downloads {
     /** Size last seen of a download, since when it hasn't changed, and whether that was already double-checked. */
     private class Seen(val bytes: Long, val since: Long, val checkedAgain: Boolean)
     private val lastSeen = HashMap<String, Seen>()
+    private var seenLoaded = false
+    private var seenSaved = 0L
     private var lastPump = 0L
+
+    /** Kept on the device too: Android may close the app between two background checks. */
+    private fun seenPrefs(ctx: Context) = ctx.getSharedPreferences("farloh_download_watch", Context.MODE_PRIVATE)
+
+    private fun loadSeen(ctx: Context) {
+        if (seenLoaded) return
+        seenLoaded = true
+        for ((key, v) in seenPrefs(ctx).all) {
+            val p = (v as? String)?.split('|') ?: continue
+            if (p.size != 3) continue
+            lastSeen[key] = Seen(p[0].toLongOrNull() ?: continue, p[1].toLongOrNull() ?: continue, p[2] == "1")
+        }
+    }
+
+    private fun saveSeen(ctx: Context, now: Long) {
+        seenSaved = now
+        val e = seenPrefs(ctx).edit().clear()
+        for ((key, s) in lastSeen) e.putString(key, "${s.bytes}|${s.since}|${if (s.checkedAgain) 1 else 0}")
+        e.apply()
+    }
     /** When the next background check is due (so it isn't set again on every look). */
     private var nextCheck = 0L
 
@@ -106,6 +130,7 @@ object Downloads {
                     waiting = o.optBoolean("waiting"),
                     tries = o.optInt("tries"),
                     retryAt = o.optLong("retryAt"),
+                    fileTag = o.optString("tag"),
                 )
             }
         } catch (e: Exception) {
@@ -125,9 +150,14 @@ object Downloads {
             if (e.waiting) o.put("waiting", true)
             if (e.tries > 0) o.put("tries", e.tries)
             if (e.retryAt > 0) o.put("retryAt", e.retryAt)
+            if (e.fileTag.isNotEmpty()) o.put("tag", e.fileTag)
             arr.put(o)
         }
-        listFile(ctx).writeText(arr.toString())
+        // Via a temporary file: a power cut while saving must not lose the whole list.
+        val f = listFile(ctx)
+        val tmp = File(f.path + ".tmp")
+        tmp.writeText(arr.toString())
+        if (!tmp.renameTo(f)) f.writeText(arr.toString())
     }
 
     fun find(ctx: Context, key: String): DownloadEntry? = list(ctx).firstOrNull { it.key == key }
@@ -190,6 +220,7 @@ object Downloads {
         val online = isOnline(ctx)
         val gap = now - lastPump > GAP_MS
         lastPump = now
+        loadSeen(ctx)
         for (i in all.indices) {
             val e = all[i]
             val s = st[e.key]
@@ -210,6 +241,8 @@ object Downloads {
             // A minute's pause first: the provider may still count the dead connection for a little while.
             all[i] = e.copy(dmId = -1, waiting = true, tries = e.tries + 1, retryAt = now + 60_000)
         }
+        lastSeen.keys.retainAll(all.map { it.key }.toSet()) // deleted ones
+        if (gap || now - seenSaved > GAP_MS) saveSeen(ctx, now)
         // Start what fits, oldest first, per subscription.
         val store = Store.get(ctx)
         for (pid in all.filter { it.waiting }.map { it.playlistId }.distinct()) {
@@ -224,9 +257,11 @@ object Downloads {
             for (e in all.filter { it.playlistId == pid && it.waiting && it.retryAt <= now }.sortedBy { it.added }) {
                 if (free <= 0) break
                 val url = if (e.kind == Kind.EPISODE) acc.episodeUrl(e.streamId, e.ext) else acc.movieUrl(e.streamId, e.ext)
-                val id = enqueue(ctx, e, url, folder) ?: continue
+                folder.resolve(e.fileName).delete() // what's left of an earlier attempt
+                val attempt = e.copy(fileTag = now.toString(36))
+                val id = enqueue(ctx, attempt, url) ?: continue
                 val i = all.indexOfFirst { it.key == e.key }
-                all[i] = e.copy(dmId = id, waiting = false, retryAt = 0)
+                all[i] = attempt.copy(dmId = id, waiting = false, retryAt = 0)
                 free--
                 changed = true
             }
@@ -264,9 +299,8 @@ object Downloads {
         } else cm.activeNetworkInfo?.isConnected == true
     }.getOrDefault(false)
 
-    private fun enqueue(ctx: Context, e: DownloadEntry, url: String, folder: File): Long? {
+    private fun enqueue(ctx: Context, e: DownloadEntry, url: String): Long? {
         val dm = ctx.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager ?: return null
-        folder.resolve(e.fileName).delete()
         val request = DownloadManager.Request(Uri.parse(url))
             .setTitle(listOfNotNull(e.showTitle, e.title).joinToString(" — "))
             .setDescription("Farloh TV")
