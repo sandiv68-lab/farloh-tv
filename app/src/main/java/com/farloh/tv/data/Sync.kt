@@ -117,9 +117,6 @@ object Sync {
         }
     }
 
-    /** Everything on this device is being wiped: it leaves the sync (other devices keep theirs). */
-    fun forget(ctx: Context) { p(ctx).edit().clear().commit() }
-
     /** A backup was restored: join the backup's sync again, or start afresh with the code this device had. */
     fun afterRestore(ctx: Context, backupCode: String) {
         val code = clean(backupCode) ?: code(ctx) ?: return
@@ -284,7 +281,7 @@ object Sync {
             if (mine != null && mine.unsent && mine.changed >= at) continue
             val same = mine != null && mine.deleted == deleted && mine.value?.toString() == value?.toString()
             if (!same && type != "pl") {
-                store.applySynced(if (sid == Records.SHARED) null else pids[sid], type, id, value, deleted)
+                store.applySynced(if (sid == Records.SHARED) null else pids[sid], type, id, value, deleted, at)
                 any = true
             }
             Records.putSynced(ctx, key, value, at, deleted)

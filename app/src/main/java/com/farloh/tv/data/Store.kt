@@ -732,7 +732,6 @@ class Store private constructor(context: Context) {
     private fun hash(pin: String): String =
         MessageDigest.getInstance("SHA-256").digest("farloh-parental:$pin".toByteArray()).joinToString("") { "%02x".format(it) }
 
-    /** Wipes everything (all playlists and settings). */
     // =================== Backup & restore ===================
 
     /**
@@ -741,7 +740,6 @@ class Store private constructor(context: Context) {
      * hidden groups and resume positions. Saved lists are left out; they download again.
      */
     fun exportForBackup(): JSONObject {
-        Sync.forget(app)
         val values = JSONObject()
         for ((k, v) in prefs.all) {
             if (k in SECRET_KEYS || k == "account") continue
@@ -815,8 +813,10 @@ class Store private constructor(context: Context) {
     /**
      * Applies one change made on another device: "fav.live", "pos"… (see [Records]). Only saves it here; it isn't
      * recorded as a change of this device. [pid]: the playlist it belongs to, null = a shared setting.
+     * [at]: when it was changed, by this device's clock (the other one's may be wrong), 0 = from before syncing.
      */
-    fun applySynced(pid: String?, type: String, id: String, value: Any?, deleted: Boolean) {
+    fun applySynced(pid: String?, type: String, id: String, value: Any?, deleted: Boolean, at: Long) {
+        fun time(o: JSONObject) = if (at > 0) at else o.optLong("t")
         val sec = Section.values().firstOrNull { type.endsWith(".${it.key}") }
         val o = value as? JSONObject
         val e = prefs.edit()
@@ -849,14 +849,14 @@ class Store private constructor(context: Context) {
             }
             type == "hist" -> {
                 val others = historyWithTimes(pid).filter { it.first != id }
-                val list = (if (deleted || o == null) others else others + (id to o.optLong("t"))).sortedByDescending { it.second }
+                val list = (if (deleted || o == null) others else others + (id to time(o))).sortedByDescending { it.second }
                 e.putString(k("history", pid), JSONArray(list.take(MAX_HISTORY).map { it.first }).toString())
-                if (deleted) e.remove(k("history_time_$id", pid)) else o?.let { e.putLong(k("history_time_$id", pid), it.optLong("t")) }
+                if (deleted) e.remove(k("history_time_$id", pid)) else o?.let { e.putLong(k("history_time_$id", pid), time(it)) }
             }
             type.startsWith("watch.") && sec != null -> {
                 val others = watchHistory(sec, pid).filter { it.id != id }
                 val list = if (deleted || o == null) others else others + WatchEntry(id, o.optString("n"), o.optString("i").ifEmpty { null },
-                    o.optLong("t"), o.optString("e").ifEmpty { null })
+                    time(o), o.optString("e").ifEmpty { null })
                 saveWatchHistory(sec, pid, list.sortedByDescending { it.time })
             }
             type == "pos" ->

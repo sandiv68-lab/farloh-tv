@@ -132,7 +132,11 @@ async function sync(db, home, body, now) {
     cursor = last - 1;
   }
   const out = new Map(rows.map((r) => [r.k, r]));
-  if (write) for (const r of res[3].results) out.set(r.k, r);
+  if (write) {
+    // What was found above is from before this device's own changes: where those won, the old one mustn't go back to it.
+    for (const k of changes.keys()) out.delete(k);
+    for (const r of res[3].results) out.set(r.k, r);
+  }
   return json({
     now, cursor, more, full,
     copy: home.created, // another number = started again after a clean-up: devices then send everything again
