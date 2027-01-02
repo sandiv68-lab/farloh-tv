@@ -106,7 +106,21 @@ class Store private constructor(context: Context) {
         savePlaylists(playlists().map {
             if (it.id == id) it.copy(name = name ?: it.name, account = account ?: it.account) else it
         })
-        playlists().firstOrNull { it.id == id }?.let { recordPlaylist(it, old) }
+        val new = playlists().firstOrNull { it.id == id } ?: return
+        // Another server or username: other devices may only recognise it by the new login once it's sure that the
+        // numbers are the same (see Renewal: confirmLogin, or renewSyncId if they aren't).
+        if (old == null || fingerprint(old.account) == fingerprint(new.account)) recordPlaylist(new, old)
+    }
+
+    /** Renewed, and the numbers are still the same: other devices can recognise it by the new login too. */
+    fun confirmLogin(pid: String) { playlists().firstOrNull { it.id == pid }?.let { recordPlaylist(it, null) } }
+
+    /** Another device already syncs this same subscription: use its sync id. */
+    fun adoptSyncId(pid: String, sid: String) {
+        val old = playlists().firstOrNull { it.id == pid } ?: return
+        savePlaylists(playlists().map { if (it.id == pid) it.copy(sid = sid) else it })
+        Records.move(app, old.sid, sid, old = false)
+        if (pid in combinedIds) recordCombined()
     }
 
     // ---- Sync ids ----
@@ -129,7 +143,7 @@ class Store private constructor(context: Context) {
         val old = playlists().firstOrNull { it.id == pid } ?: return
         val sid = newSyncId()
         savePlaylists(playlists().map { if (it.id == pid) it.copy(sid = sid) else it })
-        Records.move(app, old.sid, sid)
+        Records.move(app, old.sid, sid, old = true)
         recordPlaylist(old.copy(sid = sid), null)
         if (pid in combinedIds) recordCombined()
     }
@@ -201,7 +215,12 @@ class Store private constructor(context: Context) {
 
     /** Combined lists, saved by sync id (playlist ids differ on each device). */
     private fun combinedValue(): JSONObject = JSONObject().put("on", combinedOn)
-        .put("ids", JSONArray(combinedIds.mapNotNull { syncId(it) }))
+        .put("ids", JSONArray(combinedIds.mapNotNull { syncId(it) } + run {
+            // Playlists in it that only other devices have stay in it.
+            val here = playlists().map { it.sid }.toSet()
+            val a = (Records.get(app, Records.SHARED, "set", "combined")?.value as? JSONObject)?.optJSONArray("ids")
+            if (a == null) emptyList() else (0 until a.length()).map { a.optString(it) }.filter { it.isNotEmpty() && it !in here }
+        }))
     private fun recordCombined() = Records.put(app, Records.SHARED, "set", "combined", combinedValue())
 
     /** Playlists shown together, in saved order (empty when the combined view is off or has fewer than 2). */
@@ -722,6 +741,7 @@ class Store private constructor(context: Context) {
      * hidden groups and resume positions. Saved lists are left out; they download again.
      */
     fun exportForBackup(): JSONObject {
+        Sync.forget(app)
         val values = JSONObject()
         for ((k, v) in prefs.all) {
             if (k in SECRET_KEYS || k == "account") continue
@@ -743,7 +763,8 @@ class Store private constructor(context: Context) {
             val plain = if (raw.startsWith("g1:") || raw.startsWith("p1:")) Crypto.decrypt(raw) else raw
             if (plain != null) secrets.put(k, plain)
         }
-        return JSONObject().put("prefs", values).put("secrets", secrets)
+        // Restoring on another device (or after a reinstall) joins the same sync again.
+        return JSONObject().put("prefs", values).put("secrets", secrets).put("sync", Sync.code(app) ?: "")
     }
 
     /** Replaces all settings with a backup. Logins are re-encrypted with this device's key. */
@@ -786,7 +807,72 @@ class Store private constructor(context: Context) {
         ensureSyncIds()
         fillRecords()
         Records.setFlag(app, "filled_v1")
+        Sync.afterRestore(app, data.optString("sync"))
     }
+
+    // =================== Changes from other devices ===================
+
+    /**
+     * Applies one change made on another device: "fav.live", "pos"… (see [Records]). Only saves it here; it isn't
+     * recorded as a change of this device. [pid]: the playlist it belongs to, null = a shared setting.
+     */
+    fun applySynced(pid: String?, type: String, id: String, value: Any?, deleted: Boolean) {
+        val sec = Section.values().firstOrNull { type.endsWith(".${it.key}") }
+        val o = value as? JSONObject
+        val e = prefs.edit()
+        if (pid == null) {
+            when (type) {
+                "set" -> when {
+                    id == "parental_pin" -> (value as? String).let { if (it.isNullOrEmpty()) e.remove(id) else e.putString(id, it) }
+                    id == "combined" && o != null -> {
+                        val ids = o.optJSONArray("ids").strings()
+                        e.putBoolean("combined_on", o.optBoolean("on"))
+                            .putStringSet("combined_ids", playlists().filter { it.sid in ids }.map { it.id }.toHashSet())
+                    }
+                    id in SHARED_KEYS && id in SHARED_NUMBERS -> (value as? Number)?.let { e.putInt(id, it.toInt()) }
+                    id in SHARED_KEYS -> (value as? String)?.let { e.putString(id, it) }
+                }
+                "search" -> (value as? JSONArray)?.let { e.putString("search_history", it.toString()) }
+                "sort" -> {
+                    val s = id.substringBefore('|'); val cat = id.substringAfter('|')
+                    val key = if (cat == "*") "sort_$s" else "sort_${s}_$cat"
+                    if (deleted) e.remove(key) else (value as? String)?.let { e.putString(key, it) }
+                }
+            }
+            e.apply()
+            return
+        }
+        when {
+            type.startsWith("fav.") && sec != null -> {
+                val set = favorites(sec, pid)
+                if (if (deleted) set.remove(id) else set.add(id)) e.putStringSet(favKey(sec, pid), set)
+            }
+            type == "hist" -> {
+                val others = historyWithTimes(pid).filter { it.first != id }
+                val list = (if (deleted || o == null) others else others + (id to o.optLong("t"))).sortedByDescending { it.second }
+                e.putString(k("history", pid), JSONArray(list.take(MAX_HISTORY).map { it.first }).toString())
+                if (deleted) e.remove(k("history_time_$id", pid)) else o?.let { e.putLong(k("history_time_$id", pid), it.optLong("t")) }
+            }
+            type.startsWith("watch.") && sec != null -> {
+                val others = watchHistory(sec, pid).filter { it.id != id }
+                val list = if (deleted || o == null) others else others + WatchEntry(id, o.optString("n"), o.optString("i").ifEmpty { null },
+                    o.optLong("t"), o.optString("e").ifEmpty { null })
+                saveWatchHistory(sec, pid, list.sortedByDescending { it.time })
+            }
+            type == "pos" ->
+                if (deleted) e.remove(k("pos_$id", pid)).remove(k("dur_$id", pid))
+                else if (o != null) e.putLong(k("pos_$id", pid), o.optLong("p")).putLong(k("dur_$id", pid), o.optLong("d"))
+            type.startsWith("hidden.") && sec != null -> e.putStringSet(k("hidden_${sec.key}", pid), (value as? JSONArray).strings().toHashSet())
+            type.startsWith("order.") && sec != null -> e.putString(k("order_${sec.key}", pid), ((value as? JSONArray) ?: JSONArray()).toString())
+            type == "sort" -> {
+                val key = "sort_${id.substringBefore('|')}_$pid|${id.substringAfter('|')}"
+                if (deleted) e.remove(key) else (value as? String)?.let { e.putString(key, it) }
+            }
+        }
+        e.apply()
+    }
+
+    private fun JSONArray?.strings(): List<String> = this?.let { a -> (0 until a.length()).map { a.optString(it) } }.orEmpty()
 
     // =================== Records (groundwork for sync) ===================
 
@@ -882,6 +968,7 @@ class Store private constructor(context: Context) {
          */
         private val SHARED_KEYS = setOf("subtitle_mode", "subtitle_language", "subs_languages", "subs_server", "subs_custom_url",
             "history_limit", "recent_limit", "search_history_limit", "rec_pad_before", "rec_pad_after")
+        private val SHARED_NUMBERS = setOf("history_limit", "recent_limit", "search_history_limit", "rec_pad_before", "rec_pad_after")
 
         fun defaultName(account: Account): String =
             runCatching { android.net.Uri.parse(account.server).host }.getOrNull()?.takeIf { it.isNotBlank() } ?: account.username

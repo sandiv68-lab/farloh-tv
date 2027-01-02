@@ -165,8 +165,18 @@ class BrowseActivity : BaseActivity() {
         load()
     }
 
+    override fun onPause() {
+        super.onPause()
+        com.farloh.tv.data.Sync.onArrived = null
+    }
+
     override fun onResume() {
         super.onResume()
+        // Something changed on another device: show it (the highlight stays where it is).
+        com.farloh.tv.data.Sync.onArrived = {
+            if (data != null && signature() != stateSignature) render(keepScroll = true)
+            else if (data != null && section != Section.LIVE) itemAdapter.refreshRows()
+        }
         // Re-draw only if favourites, history or parental settings changed while away.
         if (data != null && signature() != stateSignature) render(keepScroll = true)
         else if (data != null && section != Section.LIVE) itemAdapter.refreshRows() // watched bars

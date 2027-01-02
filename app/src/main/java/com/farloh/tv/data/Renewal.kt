@@ -35,6 +35,14 @@ object Renewal {
 
     fun isPending(ctx: Context, pid: String) = pid in pendingSet(ctx)
 
+    /** Waiting, and not all matched yet (once matched it only waits to be reported). Sync leaves these alone. */
+    @Synchronized
+    fun isMatching(ctx: Context, pid: String): Boolean {
+        if (!isPending(ctx, pid)) return false
+        val secs = runCatching { JSONObject(file(ctx, pid).readText()).getJSONObject("sections") }.getOrNull() ?: return false
+        return Section.values().any { secs.optJSONObject(it.key)?.has("result") != true }
+    }
+
     // ---------------- Before the change ----------------
 
     /** Edit server & login with a new server or username: call before the old lists are deleted. */
@@ -141,7 +149,9 @@ object Renewal {
         f.writeText(root.toString())
         // Renewed with other numbers: a new sync id, so a device still on the old login never gets these numbers.
         val results = Section.values().map { root.getJSONObject("sections").optJSONObject(it.key)?.optJSONObject("result") }
-        if (!carry && results.all { it != null } && results.any { it!!.optBoolean("byName") }) Store.get(ctx).renewSyncId(pid)
+        if (!carry && results.all { it != null }) {
+            if (results.any { it!!.optBoolean("byName") }) Store.get(ctx).renewSyncId(pid) else Store.get(ctx).confirmLogin(pid)
+        }
     }
 
     private fun hasAnything(o: JSONObject) = listOf("fav", "hist", "watch", "rec", "hidden", "order").any { (o.optJSONArray(it)?.length() ?: 0) > 0 } ||

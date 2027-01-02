@@ -20,6 +20,9 @@ import org.json.JSONObject
 object Records {
     const val SHARED = "_"
 
+    /** Something changed here that should be sent soon (not resume points: those go every few minutes). */
+    @Volatile var onChange: (() -> Unit)? = null
+
     @Volatile private var prefs: android.content.SharedPreferences? = null
 
     private fun p(ctx: Context) = prefs ?: ctx.applicationContext.getSharedPreferences("farloh_records", Context.MODE_PRIVATE)
@@ -47,6 +50,7 @@ object Records {
     /** Something changed on this device now. */
     fun put(ctx: Context, scope: String, type: String, id: String, value: Any?) = safe {
         p(ctx).edit().putString(key(scope, type, id), encode(value, System.currentTimeMillis(), false)).apply()
+        if (type != "pos") onChange?.invoke()
     }
 
     /** Several changes at once. [changes]: (type, id, value); value null with [delete] = deleted marker. */
@@ -56,12 +60,48 @@ object Records {
         val e = p(ctx).edit()
         for ((type, id, v) in changes) e.putString(key(scope, type, id), encode(v, now, delete))
         e.apply()
+        onChange?.invoke()
     }
 
     fun delete(ctx: Context, scope: String, type: String, id: String) = safe {
         // Nothing to tell other devices about something that was never recorded.
         if (!p(ctx).contains(key(scope, type, id))) return@safe
         p(ctx).edit().putString(key(scope, type, id), encode(null, System.currentTimeMillis(), true)).apply()
+        onChange?.invoke()
+    }
+
+    // ---------------- For Sync ----------------
+
+    /** What hasn't been sent yet: key → the record as saved (to see later if it changed again meanwhile). */
+    fun unsent(ctx: Context, limit: Int, skipScopes: Set<String>): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        for ((k, v) in p(ctx).all) {
+            if (v !is String || !v.contains("\"u\":1") || k.startsWith("meta:") || k.substringBefore('|') in skipScopes) continue
+            if (parse(v)?.unsent != true) continue
+            out[k] = v
+            if (out.size >= limit) break
+        }
+        return out
+    }
+
+    /** These were sent. One that changed again since stays unsent. */
+    fun markSent(ctx: Context, sent: Map<String, String>) = safe {
+        val e = p(ctx).edit()
+        for ((k, raw) in sent) if (p(ctx).getString(k, null) == raw) e.putString(k, JSONObject(raw).apply { remove("u") }.toString())
+        e.apply()
+    }
+
+    fun markAllUnsent(ctx: Context) = safe {
+        val e = p(ctx).edit()
+        for ((k, v) in p(ctx).all) if (v is String && !k.startsWith("meta:")) e.putString(k, JSONObject(v).put("u", 1).toString())
+        e.apply()
+    }
+
+    fun byKey(ctx: Context, key: String): Rec? = p(ctx).getString(key, null)?.let { parse(it) }
+
+    /** Saves a record that came from another device (nothing to send back). */
+    fun putSynced(ctx: Context, key: String, value: Any?, changed: Long, deleted: Boolean) = safe {
+        p(ctx).edit().putString(key, JSONObject(encode(value, changed, deleted)).apply { remove("u") }.toString()).apply()
     }
 
     /** All records of a playlist (or of the shared settings), by key without the scope. */
@@ -82,14 +122,17 @@ object Records {
         e.apply()
     }
 
-    /** A playlist got a new sync id: its records go along (not the deleted markers or the old login's record). */
-    fun move(ctx: Context, from: String, to: String) = safe {
+    /**
+     * A playlist got another sync id: its records go along (not the deleted markers or the old login's record).
+     * [old]: they count as older than anything other devices have under that id.
+     */
+    fun move(ctx: Context, from: String, to: String, old: Boolean) = safe {
         val e = p(ctx).edit()
         for ((k, v) in p(ctx).all) {
             if (!k.startsWith("$from|")) continue
             e.remove(k)
             if (v is String && !k.startsWith("$from|pl|") && parse(v)?.deleted == false)
-                e.putString(to + k.substring(from.length), JSONObject(v).put("u", 1).toString())
+                e.putString(to + k.substring(from.length), JSONObject(v).put("u", 1).apply { if (old) put("c", 0L) }.toString())
         }
         e.apply()
     }
@@ -127,7 +170,9 @@ object Records {
         val e = prefs.edit()
         for ((type, id, v) in current) {
             val k = key(scope, type, id)
-            if (!prefs.contains(k)) e.putString(k, encode(v, 0L, false))
+            // Recently watched knows when it was watched.
+            val at = if (type == "hist" || type.startsWith("watch.")) (v as? JSONObject)?.optLong("t") ?: 0L else 0L
+            if (!prefs.contains(k)) e.putString(k, encode(v, at, false))
         }
         e.apply()
     }

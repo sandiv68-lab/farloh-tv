@@ -20,6 +20,7 @@ import com.farloh.tv.data.Catalog
 import com.farloh.tv.data.OnlineSubs
 import com.farloh.tv.data.OpenSubtitles
 import com.farloh.tv.data.Section
+import com.farloh.tv.data.Sync
 import com.farloh.tv.data.Xtream
 import com.farloh.tv.net.Net
 import kotlinx.coroutines.launch
@@ -504,6 +505,35 @@ class SettingsActivity : BaseActivity() {
             startActivity(Intent(this, DownloadsActivity::class.java))
         }
 
+        val syncCode = Sync.code(this)
+        r += Row.Header("Sync", "sync", R.drawable.ic_refresh, if (syncCode == null) "Share favourites and history between your devices" else "On")
+        if (syncCode == null) {
+            r += Row.Item("Start syncing", "", "On your first device: makes a code for your other devices") { syncStart() }
+            r += Row.Item("Join with a code", "", "If you already started on another device") { syncJoin() }
+        } else {
+            r += Row.Item("Sync code", Sync.pretty(syncCode), "Enter it on your other devices: Settings → Sync → Join with a code") { syncShowCode() }
+            r += Row.Item("Sync now", Sync.lastOk(this).let { if (it == 0L) "Not yet" else "Last: " + Fmt.ago(it) },
+                Sync.problem(this) ?: "It also syncs by itself: when you open or leave the app, when you pause or stop, and every 3 minutes") {
+                syncWork("Syncing…", "Everything is up to date") { Sync.syncNow(this) }
+            }
+            r += Row.Item("Change code", "", "Makes a new code; the old one stops working. Do this if someone else got your code") {
+                Dialogs.confirm(this, "Make a new code?", "Your other devices stop syncing until you enter the new code on them. Nothing is lost.", "New code") {
+                    syncWork("Changing the code…", null, { syncShowCode() }) { Sync.changeCode(this) }
+                }
+            }
+            r += Row.Item("Use another code", "", "Join the sync of another device instead") { syncJoin() }
+            r += Row.Item("Turn off sync", "", "Everything stays on this device") { syncOff() }
+        }
+        r += Row.Item("What is synced?", "") {
+            AlertDialog.Builder(this).setTitle("What is synced?")
+                .setMessage("Synced between your devices:\n• Favourites and Recently watched\n• Where you stopped, and what you've watched\n" +
+                    "• Hidden groups, their order and sorting\n• Subtitle settings, list sizes, recording extra time, search history and the parental PIN\n\n" +
+                    "Stays on each device:\n• Server logins (never sent)\n• Screen, player and sound settings\n• Downloads and recordings\n\n" +
+                    "It's kept online under your code only. Anyone who has the code can see and change it, so only share it with your household. " +
+                    "A code nobody uses for 6 months is deleted.")
+                .setPositiveButton("OK", null).show()
+        }
+
         r += Row.Header("Backup & restore", "backup", R.drawable.ic_backup,
             "Save playlists, favourites and settings to a file")
         r += Row.Item("Create backup", "",
@@ -654,6 +684,62 @@ class SettingsActivity : BaseActivity() {
             .setItems(opts.map { it.first }.toTypedArray()) { _, which -> opts[which].second() }
             .setNegativeButton("Close", null)
             .show()
+    }
+
+    // ---------------- Sync ----------------
+
+    /** Runs something online with a "please wait" box, then shows the result or what went wrong. */
+    private fun syncWork(title: String, done: String?, then: () -> Unit = {}, work: suspend () -> Unit) {
+        val wait = AlertDialog.Builder(this).setTitle(title).setMessage("Please wait…").setCancelable(false).show()
+        lifecycleScope.launch {
+            val error = try { work(); null }
+                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (e: Exception) { e.message ?: "Something went wrong. Please try again." }
+            runCatching { wait.dismiss() }
+            refresh()
+            if (error != null) AlertDialog.Builder(this@SettingsActivity).setTitle("Sync").setMessage(error).setPositiveButton("OK", null).show()
+            else { done?.let { toast(it) }; then() }
+        }
+    }
+
+    private fun syncStart() {
+        AlertDialog.Builder(this).setTitle("Do you already have a code?")
+            .setMessage("If you started syncing on another device, use that device's code here too. Two different codes don't share anything.")
+            .setPositiveButton("I have a code") { _, _ -> syncJoin() }
+            .setNegativeButton("Make a new code") { _, _ ->
+                syncWork("Starting sync…", null, { syncShowCode() }) { Sync.start(this) }
+            }
+            .show()
+    }
+
+    private fun syncJoin() {
+        Dialogs.input(this, "Enter the code from your other device", hint = "FARLOH-XXXX-XXXX", maxLength = 24) { typed ->
+            val code = Sync.clean(typed)
+            when {
+                code == null -> toast("That isn't a complete code. It looks like FARLOH-7K2Q-9MXD.", long = true)
+                code == Sync.code(this) -> toast("This device already uses that code.")
+                else -> syncWork("Joining…", "Joined. This device now syncs with the others.") { Sync.join(this, code) }
+            }
+        }
+    }
+
+    private fun syncShowCode() {
+        val code = Sync.code(this) ?: return
+        AlertDialog.Builder(this).setTitle(Sync.pretty(code))
+            .setMessage("On your other device, open Settings → Sync → Join with a code, and enter this code.\n\n" +
+                "It works like a password, so only share it with your household. You can always find it here again.")
+            .setPositiveButton("OK", null).show()
+    }
+
+    private fun syncOff() {
+        AlertDialog.Builder(this).setTitle("Turn off sync?")
+            .setItems(arrayOf("Turn off on this device", "Turn off and delete the online copy")) { _, which ->
+                if (which == 0) syncWork("Turning off…", "Sync is off on this device") { Sync.turnOff(this, deleteOnline = false) }
+                else Dialogs.confirm(this, "Delete the online copy?", "Your other devices stop syncing too. Everything stays on each device.", "Delete") {
+                    syncWork("Deleting…", "Sync is off and the online copy is deleted") { Sync.turnOff(this, deleteOnline = true) }
+                }
+            }
+            .setNegativeButton("Cancel", null).show()
     }
 
     /** Renewal added as a new playlist: bring the old one's favourites, history, progress and groups across. */

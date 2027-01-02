@@ -48,7 +48,7 @@ async function handle(req, env) {
   if (!body || typeof body !== "object") return fail(400, "json");
 
   const db = env.DB, now = Date.now(), id = await fingerprint(code);
-  const home = await db.prepare("SELECT hid, used, bytes, revoked FROM households WHERE code = ?").bind(id).first();
+  const home = await db.prepare("SELECT hid, created, used, bytes, revoked FROM households WHERE code = ?").bind(id).first();
   if (home && home.revoked) return fail(410, "changed");
 
   if (path === "/v1/start") {
@@ -72,7 +72,8 @@ async function handle(req, env) {
   if (path === "/v1/delete") {
     await db.batch([
       db.prepare("DELETE FROM records WHERE hid = ?").bind(home.hid),
-      db.prepare("DELETE FROM households WHERE hid = ?").bind(home.hid),
+      // The code stays marked as no longer valid, or another device would put everything back.
+      db.prepare("UPDATE households SET revoked = 1, bytes = 0 WHERE hid = ?").bind(home.hid),
     ]);
     return json({ ok: true });
   }
@@ -134,6 +135,7 @@ async function sync(db, home, body, now) {
   if (write) for (const r of res[3].results) out.set(r.k, r);
   return json({
     now, cursor, more, full,
+    copy: home.created, // another number = started again after a clean-up: devices then send everything again
     changes: [...out.values()].map((r) => (r.x ? { k: r.k, c: r.c, x: 1 } : { k: r.k, c: r.c, v: r.v === null ? null : JSON.parse(r.v) })),
   });
 }

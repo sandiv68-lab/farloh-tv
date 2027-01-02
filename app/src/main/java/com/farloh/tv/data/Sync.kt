@@ -1,0 +1,321 @@
+package com.farloh.tv.data
+
+import android.content.Context
+import com.farloh.tv.BuildConfig
+import com.farloh.tv.net.Net
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+/**
+ * Settings → Sync: favourites, Recently watched, resume points, groups and shared settings on all devices that use
+ * the same sync code. Everything is kept on the device as always ([Store]); [Records] knows what changed, and this
+ * sends it and fetches what other devices changed: every 3 minutes while the app is open, when it's opened or
+ * left, when playback stops, and shortly after other changes. Logins are never sent.
+ */
+object Sync {
+
+    private const val EVERY_MS = 3 * 60_000L
+    /** Changes sent per request (the service takes up to 400). */
+    private const val BATCH = 200
+    /** No 0/O or 1/I, so a code is easy to read and type. */
+    private const val LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lock = Mutex()
+    private var soonJob: Job? = null
+    private var loopJob: Job? = null
+    @Volatile private var lastRun = 0L
+    private var fullNow = false
+
+    /** The visible screen: called (on the main thread) when something from another device arrived. */
+    @Volatile var onArrived: (() -> Unit)? = null
+
+    private fun p(ctx: Context) = ctx.applicationContext.getSharedPreferences("farloh_sync", Context.MODE_PRIVATE)
+
+    fun code(ctx: Context): String? = p(ctx).getString("code", null)
+    fun isOn(ctx: Context) = code(ctx) != null
+    /** When it last worked, 0 = not yet. */
+    fun lastOk(ctx: Context): Long = p(ctx).getLong("last_ok", 0)
+    /** What's wrong, for the Sync page; null = nothing. */
+    fun problem(ctx: Context): String? = p(ctx).getString("problem", null)
+
+    fun pretty(code: String) = "FARLOH-${code.take(4)}-${code.drop(4)}"
+
+    /** What was typed → the code: capitals, dashes and the FARLOH in front don't matter. Null = can't be one. */
+    fun clean(typed: String): String? {
+        var s = typed.uppercase().filter { it.isLetterOrDigit() }
+        if (s.length > 8) s = s.removePrefix("FARLOH")
+        return s.takeIf { it.length == 8 && it.all { c -> c in LETTERS } }
+    }
+
+    private fun newCode(): String {
+        val r = java.security.SecureRandom()
+        return (1..8).map { LETTERS[r.nextInt(LETTERS.length)] }.joinToString("")
+    }
+
+    // ---------------- Settings → Sync ----------------
+
+    /** First device: makes a code. Throws with a message to show. */
+    suspend fun start(ctx: Context) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val code = newCode()
+            post(code, "start", JSONObject())
+            begin(ctx, code, pullFirst = false)
+            run(ctx)
+        }
+    }
+
+    /** Another device: checks the code, then both devices' data are put together. */
+    suspend fun join(ctx: Context, code: String) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            try { post(code, "sync", JSONObject().put("since", Long.MAX_VALUE shr 11)) }
+            catch (e: Refused) {
+                throw IOException(when (e.status) {
+                    404 -> "That code wasn't found. Check it on your other device (Settings → Sync)."
+                    410 -> "That code was changed. Look up the new one on your other device (Settings → Sync)."
+                    else -> e.message
+                })
+            }
+            begin(ctx, code, pullFirst = true)
+            run(ctx)
+        }
+    }
+
+    /** New code, same data; the old one stops working on every device. */
+    suspend fun changeCode(ctx: Context): String = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val old = code(ctx) ?: throw IOException("Sync is off.")
+            val new = newCode()
+            post(old, "change", JSONObject().put("code", new))
+            p(ctx).edit().putString("code", new).remove("problem").apply()
+            new
+        }
+    }
+
+    /** Stops syncing here (everything stays on the device). [deleteOnline]: also for all other devices. */
+    suspend fun turnOff(ctx: Context, deleteOnline: Boolean) = withContext(Dispatchers.IO) {
+        lock.withLock {
+            val code = code(ctx)
+            if (deleteOnline && code != null) try { post(code, "delete", JSONObject()) } catch (e: Refused) { if (e.status != 404) throw e }
+            p(ctx).edit().clear().apply()
+        }
+    }
+
+    /** Everything on this device is being wiped: it leaves the sync (other devices keep theirs). */
+    fun forget(ctx: Context) { p(ctx).edit().clear().commit() }
+
+    /** A backup was restored: join the backup's sync again, or start afresh with the code this device had. */
+    fun afterRestore(ctx: Context, backupCode: String) {
+        val code = clean(backupCode) ?: code(ctx) ?: return
+        begin(ctx, code, pullFirst = true)
+        // The code may have been cleaned up since: then it's made again.
+        p(ctx).edit().putBoolean("start", true).apply()
+        now(ctx)
+    }
+
+    /** Everything that changes saved data runs on the main thread, like the screens do, so the two never mix. */
+    private suspend fun <T> main(work: () -> T): T = withContext(Dispatchers.Main) { work() }
+
+    private fun begin(ctx: Context, code: String, pullFirst: Boolean) {
+        p(ctx).edit().clear().putString("code", code).putString("server", BuildConfig.SYNC_URL).putBoolean("pull_first", pullFirst).commit()
+        Records.markAllUnsent(ctx)
+    }
+
+    // ---------------- When ----------------
+
+    /** The app came to the front / went to the back. */
+    fun appVisible(ctx: Context, visible: Boolean) {
+        Records.onChange = { soon(ctx) }
+        loopJob?.cancel()
+        now(ctx)
+        if (visible) loopJob = scope.launch { while (isActive) { delay(EVERY_MS); if (System.currentTimeMillis() - lastRun > EVERY_MS / 2) tryRun(ctx) } }
+    }
+
+    fun now(ctx: Context) { if (isOn(ctx)) scope.launch { tryRun(ctx) } }
+
+    /** After a change or a pause: in a few seconds, together with what follows, and not more than every 20 seconds. */
+    fun soon(ctx: Context) {
+        if (!isOn(ctx) || soonJob?.isActive == true) return
+        soonJob = scope.launch { delay(maxOf(3_000, lastRun + 20_000 - System.currentTimeMillis()).coerceAtMost(20_000)); tryRun(ctx) }
+    }
+
+    /** "Sync now" in Settings: throws with a message to show. */
+    suspend fun syncNow(ctx: Context) = withContext(Dispatchers.IO) { lock.withLock { run(ctx) } }
+
+    suspend fun tryRun(ctx: Context) = lock.withLock { runCatching { run(ctx) }.onFailure { if (it is CancellationException) throw it } }
+
+    // ---------------- The sync itself ----------------
+
+    private class Refused(val status: Int, message: String) : IOException(message)
+
+    private val client by lazy { Net.client.newBuilder().callTimeout(30, TimeUnit.SECONDS).build() }
+
+    private fun post(code: String, path: String, body: JSONObject): JSONObject {
+        val req = Request.Builder().url("${BuildConfig.SYNC_URL}/v1/$path").header("Authorization", "Bearer $code")
+            .post(body.toString().toRequestBody("application/json".toMediaType())).build()
+        client.newCall(req).execute().use { r ->
+            val text = r.body?.string().orEmpty()
+            if (r.isSuccessful) return try { JSONObject(text) } catch (e: Exception) { throw IOException("The sync service gave an unexpected answer.") }
+            throw Refused(r.code, when (r.code) {
+                404 -> "The sync code wasn't found."
+                410 -> "The sync code was changed or deleted on another device. Enter the new one, or turn sync off."
+                429, 503, 1027 -> "The sync service is busy. It tries again later."
+                else -> "The sync service has a problem (${r.code}). It tries again later."
+            })
+        }
+    }
+
+    private suspend fun run(ctx: Context) {
+        val prefs = p(ctx)
+        val code = prefs.getString("code", null) ?: return
+        lastRun = System.currentTimeMillis()
+        var arrived = false
+        fullNow = false
+        try {
+            // Another service than last time (test build → released app), or after a restore.
+            if (prefs.getBoolean("start", false) || prefs.getString("server", null) != BuildConfig.SYNC_URL) restart(ctx, code)
+            try { arrived = exchange(ctx, code) }
+            catch (e: Refused) {
+                if (e.status != 404 || lastOk(ctx) == 0L) throw e
+                // Not used for so long that it was cleaned up: fill it again from this device.
+                restart(ctx, code)
+                arrived = exchange(ctx, code)
+            }
+            prefs.edit().putLong("last_ok", System.currentTimeMillis())
+                .putString("problem", if (fullNow) "The online copy is full. The oldest resume points are cleared within a day, then it goes on." else null).apply()
+        } catch (e: Refused) {
+            prefs.edit().putString("problem", e.message).apply()
+            throw e
+        } catch (e: IOException) {
+            prefs.edit().putString("problem", "No connection. It tries again when you're online.").apply()
+            throw IOException("Couldn't reach the sync service. Check the internet connection.")
+        } finally {
+            if (arrived) withContext(Dispatchers.Main) { onArrived?.invoke() }
+        }
+    }
+
+    private suspend fun restart(ctx: Context, code: String) {
+        post(code, "start", JSONObject())
+        main { Records.markAllUnsent(ctx) }
+        p(ctx).edit().remove("start").putString("server", BuildConfig.SYNC_URL).putLong("cursor", 0).putBoolean("pull_first", true).apply()
+    }
+
+    /** Sends and fetches until both sides are up to date. True if anything from another device changed something here. */
+    private suspend fun exchange(ctx: Context, code: String): Boolean {
+        val prefs = p(ctx)
+        val store = Store.get(ctx)
+        var arrived = false
+        // A playlist added (or renewed) since: if other devices have it, use theirs before sending anything.
+        if (main { recognise(ctx) }) prefs.edit().putLong("cursor", 0).putBoolean("pull_first", true).apply()
+        repeat(200) {
+            val busy = store.playlists().filter { Renewal.isMatching(ctx, it.id) }.map { it.sid }.toSet()
+            // Something was left out while a playlist was being matched to its new server: fetch everything again.
+            if (prefs.getBoolean("again", false) && busy.isEmpty()) prefs.edit().remove("again").putLong("cursor", 0).apply()
+            val since = prefs.getLong("cursor", 0)
+            val pulling = prefs.getBoolean("pull_first", false)
+            val sending = if (pulling) emptyMap() else Records.unsent(ctx, BATCH, busy)
+            val changes = JSONArray()
+            for ((k, raw) in sending) {
+                val o = JSONObject(raw)
+                changes.put(JSONObject().put("k", k).put("c", o.optLong("c")).apply { if (o.optInt("x") == 1) put("x", 1) else put("v", o.opt("v")) })
+            }
+            val now = System.currentTimeMillis()
+            val res = post(code, "sync", JSONObject().put("since", since).put("now", now).put("changes", changes))
+            val shift = res.optLong("now", now) - System.currentTimeMillis()
+            // The online copy was cleaned up and another device started it again: this device has to fill it too.
+            val copy = res.optLong("copy")
+            if (prefs.getLong("copy", 0).let { it != 0L && it != copy }) {
+                main { Records.markAllUnsent(ctx) }
+                prefs.edit().putLong("copy", copy).putLong("cursor", 0).putBoolean("pull_first", true).apply()
+                return@repeat
+            }
+            prefs.edit().putLong("copy", copy).apply()
+            val full = res.optBoolean("full")
+            if (!full) main { Records.markSent(ctx, sending) }
+            val changed = res.optJSONArray("changes") ?: JSONArray()
+            // A few at a time, so a first sync with thousands of titles doesn't freeze the screen.
+            for (from in 0 until changed.length() step 25)
+                if (main { apply(ctx, changed, from, minOf(from + 25, changed.length()), shift, busy) }) arrived = true
+            prefs.edit().putLong("cursor", res.optLong("cursor", since)).apply()
+            if (res.optBoolean("more")) return@repeat
+            // Everything fetched: recognise subscriptions other devices already sync.
+            if (main { recognise(ctx) }) { prefs.edit().putLong("cursor", 0).putBoolean("pull_first", true).apply(); return@repeat }
+            if (pulling) { prefs.edit().remove("pull_first").apply(); return@repeat }
+            if (full) { fullNow = true; return arrived }
+            if (sending.size < BATCH) return arrived
+        }
+        return arrived
+    }
+
+    private fun apply(ctx: Context, changes: JSONArray, from: Int, to: Int, shift: Long, busy: Set<String>): Boolean {
+        val store = Store.get(ctx)
+        val pids = store.playlists().associate { it.sid to it.id }
+        var any = false
+        for (i in from until to) {
+            val r = changes.optJSONObject(i) ?: continue
+            val parts = r.optString("k").split("|", limit = 3)
+            if (parts.size != 3) continue
+            val (sid, type, id) = parts
+            val deleted = r.optInt("x") == 1
+            val value = if (deleted || r.isNull("v")) null else r.opt("v")
+            if (type == "pl" && sid != Records.SHARED) remember(ctx, sid, value as? JSONObject)
+            if (sid != Records.SHARED && sid !in pids) continue // a subscription this device doesn't have
+            if (sid in busy) { p(ctx).edit().putBoolean("again", true).apply(); continue }
+            val at = r.optLong("c").let { if (it == 0L) 0L else it - shift } // by this device's clock
+            val key = r.getString("k")
+            val mine = Records.byKey(ctx, key)
+            // Changed here meanwhile and not sent yet: the later change wins.
+            if (mine != null && mine.unsent && mine.changed >= at) continue
+            val same = mine != null && mine.deleted == deleted && mine.value?.toString() == value?.toString()
+            if (!same && type != "pl") {
+                store.applySynced(if (sid == Records.SHARED) null else pids[sid], type, id, value, deleted)
+                any = true
+            }
+            Records.putSynced(ctx, key, value, at, deleted)
+        }
+        return any
+    }
+
+    // ---------------- The same subscription on several devices ----------------
+
+    /** Subscriptions other devices sync: sync id → fingerprints of the logins they've had. */
+    private fun remember(ctx: Context, sid: String, v: JSONObject?) {
+        val known = JSONObject(p(ctx).getString("known", "{}") ?: "{}")
+        if (v == null) known.remove(sid) else known.put(sid, v.optJSONArray("fp") ?: JSONArray())
+        p(ctx).edit().putString("known", known.toString()).apply()
+    }
+
+    /** Gives a playlist the sync id other devices use for the same login. True if one changed. */
+    private fun recognise(ctx: Context): Boolean {
+        val store = Store.get(ctx)
+        val known = JSONObject(p(ctx).getString("known", "{}") ?: "{}")
+        var changed = false
+        for (pl in store.playlists()) {
+            if (Renewal.isMatching(ctx, pl.id)) continue
+            val fp = store.fingerprint(pl.account)
+            val ids = known.keys().asSequence().filter { sid -> known.optJSONArray(sid)?.let { a -> (0 until a.length()).any { a.optString(it) == fp } } == true }.toList()
+            // Added on two devices at the same moment: both choose the same one.
+            val best = ids.minOrNull() ?: continue
+            if (best == pl.sid || store.playlists().any { it.id != pl.id && it.sid == best }) continue
+            store.adoptSyncId(pl.id, best)
+            changed = true
+        }
+        return changed
+    }
+}

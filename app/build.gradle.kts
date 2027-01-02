@@ -32,6 +32,9 @@ android {
         versionName = "1.9.4"
         vectorDrawables.useSupportLibrary = true
         // Google Sheet (published as CSV) with news + update notices for the bell. Empty = bell hidden.
+        // Sync service (sync/ folder). Test builds (dev) use the test one, so they never touch real data.
+        val syncName = if (System.getenv("GITHUB_REF_NAME") == "main") "farloh-sync" else "farloh-sync-test"
+        buildConfigField("String", "SYNC_URL", "\"https://$syncName.sandiv68.workers.dev\"")
         buildConfigField("String", "FEED_URL", "\"${(project.findProperty("farloh.feedUrl") as String?) ?: ""}\"")
     }
 

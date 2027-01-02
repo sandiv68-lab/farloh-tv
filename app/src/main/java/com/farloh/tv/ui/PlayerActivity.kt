@@ -454,6 +454,7 @@ class PlayerActivity : BaseActivity() {
         // Picture-in-picture window was closed: end this player task.
         if (pipActive) finishAndRemoveTask()
         savePosition()
+        com.farloh.tv.data.Sync.now(this)
         PlayQueue.index = index
         resumeOnStart = true
         handler.removeCallbacksAndMessages(null)
@@ -957,6 +958,8 @@ class PlayerActivity : BaseActivity() {
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
+            // Paused or ended: other devices get the position soon.
+            if (!isPlaying && player?.playWhenReady == false) { savePosition(); com.farloh.tv.data.Sync.soon(this@PlayerActivity) }
             updatePipParams()
             if (isLive) updateLivePlayPause()
         }
