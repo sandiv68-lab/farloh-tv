@@ -164,6 +164,16 @@ object Downloads {
 
     fun find(ctx: Context, key: String): DownloadEntry? = list(ctx).firstOrNull { it.key == key }
 
+    /** Downloads of one playlist (or of one that was removed since): the same number in another playlist is another title. */
+    fun listFor(ctx: Context, pid: String?): List<DownloadEntry> {
+        val store = Store.get(ctx)
+        val id = store.playlist(pid)?.id
+        val others = store.playlists().map { it.id }.toSet() - setOfNotNull(id)
+        return list(ctx).filter { it.playlistId !in others }
+    }
+
+    fun find(ctx: Context, key: String, pid: String?): DownloadEntry? = listFor(ctx, pid).firstOrNull { it.key == key }
+
     /** Adds a download: it starts now if a connection is free, else it waits. Returns null on success or an error message. */
     @Synchronized
     fun start(ctx: Context, p: Playable): String? {

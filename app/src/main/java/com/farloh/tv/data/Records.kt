@@ -14,7 +14,7 @@ import org.json.JSONObject
  * Types: fav.live / fav.vod / fav.series (id = item), hist (Live TV history, id = channel),
  * watch.vod / watch.series (Recently watched), pos (resume point, id = e.g. MOVIE_123),
  * hidden.<section> / order.<section> (id = "all"), sort (id = "<section>|<category>"),
- * set (shared setting, id = setting), search (id = "all"), pl (a playlist: name + login fingerprints).
+ * set (shared setting, id = setting), search (id = "all"), pl (a playlist: login fingerprints).
  * Value: {"v": value, "c": changed (ms), "x": 1 if deleted, "u": 1 until sent}.
  */
 object Records {
@@ -99,9 +99,18 @@ object Records {
 
     fun byKey(ctx: Context, key: String): Rec? = p(ctx).getString(key, null)?.let { parse(it) }
 
-    /** Saves a record that came from another device (nothing to send back). */
-    fun putSynced(ctx: Context, key: String, value: Any?, changed: Long, deleted: Boolean) = safe {
-        p(ctx).edit().putString(key, JSONObject(encode(value, changed, deleted)).apply { remove("u") }.toString()).apply()
+    /** Saves records that came from other devices (nothing to send back): key → value, time, deleted. */
+    fun putSynced(ctx: Context, list: Map<String, Rec>) = safe {
+        if (list.isEmpty()) return@safe
+        val e = p(ctx).edit()
+        for ((k, r) in list) e.putString(k, JSONObject(encode(r.value, r.changed, r.deleted)).apply { remove("u") }.toString())
+        e.apply()
+    }
+
+    /** Drops records of something that isn't synced any more (here only). */
+    fun forget(ctx: Context, keys: List<String>) = safe {
+        val gone = keys.filter { p(ctx).contains(it) }
+        if (gone.isNotEmpty()) p(ctx).edit().apply { gone.forEach { remove(it) } }.apply()
     }
 
     /** All records of a playlist (or of the shared settings), by key without the scope. */

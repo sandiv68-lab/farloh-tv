@@ -42,10 +42,12 @@ class Store private constructor(context: Context) {
 
     /** After construction (the settings below the init block exist by then). */
     private fun startup() {
-        ensureSyncIds()
-        if (!Records.flag(app, "filled_v1")) { fillRecords(); Records.setFlag(app, "filled_v1") }
-        // Records of playlists that are no longer here (e.g. after going back to an older version and forward again).
-        Records.keepOnly(app, playlists().map { it.sid }.toSet() + Records.SHARED)
+        // (New ids also after going back to an older version and forward again: their records are made again.)
+        if (ensureSyncIds() || !Records.flag(app, "filled_v1")) { fillRecords(); Records.setFlag(app, "filled_v1") }
+        // Records of playlists that are no longer here. Not if the saved logins couldn't be read this time.
+        if (playlists().isNotEmpty() || !prefs.contains(KEY_PLAYLISTS)) Records.keepOnly(app, playlists().map { it.sid }.toSet() + Records.SHARED)
+        // Not synced any more (test build 107): where the subtitle login is sent is each device's own choice.
+        Records.forget(app, listOf("subs_server", "subs_custom_url").map { Records.key(Records.SHARED, "set", it) })
     }
 
     // =================== Playlists ===================
@@ -122,7 +124,10 @@ class Store private constructor(context: Context) {
         val old = playlists().firstOrNull { it.id == pid } ?: return
         savePlaylists(playlists().map { if (it.id == pid) it.copy(sid = sid) else it })
         Records.move(app, old.sid, sid, old = false)
-        if (pid in combinedIds) recordCombined()
+        // In the combined lists on the other devices? Then here too.
+        val combined = (Records.get(app, Records.SHARED, "set", "combined")?.value as? JSONObject)?.optJSONArray("ids").strings()
+        if (sid in combined) prefs.edit().putStringSet("combined_ids", HashSet(combinedIds + pid)).apply()
+        else if (pid in combinedIds) recordCombined()
     }
 
     // ---- Sync ids ----
@@ -134,10 +139,11 @@ class Store private constructor(context: Context) {
     }
 
     /** Playlists saved before sync ids existed get one. */
-    private fun ensureSyncIds() {
+    private fun ensureSyncIds(): Boolean {
         val all = playlists()
-        if (all.none { it.sid.isEmpty() }) return
+        if (all.none { it.sid.isEmpty() }) return false
         savePlaylists(all.map { if (it.sid.isEmpty()) it.copy(sid = newSyncId()) else it })
+        return true
     }
 
     /** Renewed onto a server with other numbers: from now on it syncs as a new playlist, known by its new login. */
@@ -833,67 +839,91 @@ class Store private constructor(context: Context) {
 
     // =================== Changes from other devices ===================
 
+    /** A change made on another device: "fav.live", "pos"… (see [Records]). [pid]: its playlist, null = a shared setting. */
+    class Synced(val pid: String?, val type: String, val id: String, val value: Any?, val deleted: Boolean,
+                 /** When, by this device's clock (the other one's may be wrong); 0 = from before syncing. */
+                 val at: Long)
+
+    /** Shared settings this version knows; others (from a newer or test version) are left alone. */
+    fun isSharedSetting(id: String) = id == "parental_pin" || id == "combined" || id in SHARED_KEYS
+
     /**
-     * Applies one change made on another device: "fav.live", "pos"… (see [Records]). Only saves it here; it isn't
-     * recorded as a change of this device. [pid]: the playlist it belongs to, null = a shared setting.
-     * [at]: when it was changed, by this device's clock (the other one's may be wrong), 0 = from before syncing.
+     * Applies changes made on other devices. Only saves them here; they aren't recorded as changes of this device.
+     * All in one go: older devices write the whole settings file for every separate save.
      */
-    fun applySynced(pid: String?, type: String, id: String, value: Any?, deleted: Boolean, at: Long) {
-        fun time(o: JSONObject) = if (at > 0) at else o.optLong("t")
-        val sec = Section.values().firstOrNull { type.endsWith(".${it.key}") }
-        val o = value as? JSONObject
+    fun applySynced(changes: List<Synced>) {
         val e = prefs.edit()
-        if (pid == null) {
-            when (type) {
-                "set" -> when {
-                    id == "parental_pin" -> (value as? String).let { if (it.isNullOrEmpty()) e.remove(id) else e.putString(id, it) }
-                    id == "combined" && o != null -> {
-                        val ids = o.optJSONArray("ids").strings()
-                        e.putBoolean("combined_on", o.optBoolean("on"))
-                            .putStringSet("combined_ids", playlists().filter { it.sid in ids }.map { it.id }.toHashSet())
-                    }
-                    id in SHARED_KEYS && id in SHARED_NUMBERS -> (value as? Number)?.let { e.putInt(id, it.toInt()) }
-                    id in SHARED_KEYS -> (value as? String)?.let { e.putString(id, it) }
-                }
-                "search" -> (value as? JSONArray)?.let { e.putString("search_history", it.toString()) }
-                "sort" -> {
-                    val s = id.substringBefore('|'); val cat = id.substringAfter('|')
-                    val key = if (cat == "*") "sort_$s" else "sort_${s}_$cat"
-                    if (deleted) e.remove(key) else (value as? String)?.let { e.putString(key, it) }
-                }
-            }
-            e.apply()
-            return
+        for ((where, list) in changes.groupBy { it.pid to it.type }) {
+            // One that can't be read must not stop the rest.
+            runCatching { if (where.first == null) list.forEach { applyShared(e, it) } else applyList(e, where.first!!, where.second, list) }
+                .onFailure { Log.w("FarlohStore", "synced change not applied", it) }
         }
+        e.apply()
+    }
+
+    private fun applyShared(e: android.content.SharedPreferences.Editor, c: Synced) {
+        val id = c.id; val value = c.value; val o = value as? JSONObject
+        when (c.type) {
+            "set" -> when {
+                id == "parental_pin" -> (value as? String).let { if (it.isNullOrEmpty()) e.remove(id) else e.putString(id, it) }
+                id == "combined" && o != null -> {
+                    val ids = o.optJSONArray("ids").strings()
+                    e.putBoolean("combined_on", o.optBoolean("on"))
+                        .putStringSet("combined_ids", playlists().filter { it.sid in ids }.map { it.id }.toHashSet())
+                }
+                id in SHARED_KEYS && id in SHARED_NUMBERS -> (value as? Number)?.let { e.putInt(id, it.toInt()) }
+                id in SHARED_KEYS -> (value as? String)?.let { e.putString(id, it) }
+            }
+            "search" -> (value as? JSONArray)?.let { e.putString("search_history", it.toString()) }
+            "sort" -> {
+                val s = id.substringBefore('|'); val cat = id.substringAfter('|')
+                val key = if (cat == "*") "sort_$s" else "sort_${s}_$cat"
+                if (c.deleted) e.remove(key) else (value as? String)?.let { e.putString(key, it) }
+            }
+        }
+    }
+
+    /** Changes of one type for one playlist. */
+    private fun applyList(e: android.content.SharedPreferences.Editor, pid: String, type: String, list: List<Synced>) {
+        fun time(c: Synced) = if (c.at > 0) c.at else (c.value as? JSONObject)?.optLong("t") ?: 0L
+        val sec = Section.values().firstOrNull { type.endsWith(".${it.key}") }
         when {
             type.startsWith("fav.") && sec != null -> {
                 val set = favorites(sec, pid)
-                if (if (deleted) set.remove(id) else set.add(id)) e.putStringSet(favKey(sec, pid), set)
+                for (c in list) if (c.deleted) set.remove(c.id) else set.add(c.id)
+                e.putStringSet(favKey(sec, pid), set)
             }
             type == "hist" -> {
-                val others = historyWithTimes(pid).filter { it.first != id }
-                val list = (if (deleted || o == null) others else others + (id to time(o))).sortedByDescending { it.second }
-                e.putString(k("history", pid), JSONArray(list.take(MAX_HISTORY).map { it.first }).toString())
-                if (deleted) e.remove(k("history_time_$id", pid)) else o?.let { e.putLong(k("history_time_$id", pid), time(it)) }
+                val all = historyWithTimes(pid).toMap(LinkedHashMap())
+                for (c in list) {
+                    all.remove(c.id)
+                    if (c.deleted || c.value !is JSONObject) e.remove(k("history_time_${c.id}", pid))
+                    else { all[c.id] = time(c); e.putLong(k("history_time_${c.id}", pid), time(c)) }
+                }
+                e.putString(k("history", pid), JSONArray(all.entries.sortedByDescending { it.value }.take(MAX_HISTORY).map { it.key }).toString())
             }
             type.startsWith("watch.") && sec != null -> {
-                val others = watchHistory(sec, pid).filter { it.id != id }
-                val image = o?.optString("i")?.ifEmpty { null } ?: watchHistory(sec, pid).firstOrNull { it.id == id }?.image
-                val list = if (deleted || o == null) others else others + WatchEntry(id, o.optString("n"), image,
-                    time(o), o.optString("e").ifEmpty { null })
-                saveWatchHistory(sec, pid, list.sortedByDescending { it.time })
+                val all = watchHistory(sec, pid).associateByTo(LinkedHashMap()) { it.id }
+                for (c in list) {
+                    val old = all.remove(c.id)
+                    val o = c.value as? JSONObject
+                    if (!c.deleted && o != null) all[c.id] = WatchEntry(c.id, o.optString("n"), o.optString("i").ifEmpty { null } ?: old?.image,
+                        time(c), o.optString("e").ifEmpty { null })
+                }
+                saveWatchHistory(sec, pid, all.values.sortedByDescending { it.time })
             }
-            type == "pos" ->
-                if (deleted) e.remove(k("pos_$id", pid)).remove(k("dur_$id", pid))
-                else if (o != null) e.putLong(k("pos_$id", pid), o.optLong("p")).putLong(k("dur_$id", pid), o.optLong("d"))
-            type.startsWith("hidden.") && sec != null -> e.putStringSet(k("hidden_${sec.key}", pid), (value as? JSONArray).strings().toHashSet())
-            type.startsWith("order.") && sec != null -> e.putString(k("order_${sec.key}", pid), ((value as? JSONArray) ?: JSONArray()).toString())
-            type == "sort" -> {
-                val key = "sort_${id.substringBefore('|')}_$pid|${id.substringAfter('|')}"
-                if (deleted) e.remove(key) else (value as? String)?.let { e.putString(key, it) }
+            type == "pos" -> for (c in list) {
+                val o = c.value as? JSONObject
+                if (c.deleted) e.remove(k("pos_${c.id}", pid)).remove(k("dur_${c.id}", pid))
+                else if (o != null) e.putLong(k("pos_${c.id}", pid), o.optLong("p")).putLong(k("dur_${c.id}", pid), o.optLong("d"))
+            }
+            type.startsWith("hidden.") && sec != null -> for (c in list) (c.value as? JSONArray)?.let { e.putStringSet(k("hidden_${sec.key}", pid), it.strings().toHashSet()) }
+            type.startsWith("order.") && sec != null -> for (c in list) (c.value as? JSONArray)?.let { e.putString(k("order_${sec.key}", pid), it.toString()) }
+            type == "sort" -> for (c in list) {
+                val key = "sort_${c.id.substringBefore('|')}_$pid|${c.id.substringAfter('|')}"
+                if (c.deleted) e.remove(key) else (c.value as? String)?.let { e.putString(key, it) }
             }
         }
-        e.apply()
     }
 
     private fun JSONArray?.strings(): List<String> = this?.let { a -> (0 until a.length()).map { a.optString(it) } }.orEmpty()
@@ -991,7 +1021,7 @@ class Store private constructor(context: Context) {
          * the parental PIN, combined lists, search history and sort choices.
          */
         private const val SERVER_MARK = "{server}"
-        private val SHARED_KEYS = setOf("subtitle_mode", "subtitle_language", "subs_languages", "subs_server", "subs_custom_url",
+        private val SHARED_KEYS = setOf("subtitle_mode", "subtitle_language", "subs_languages",
             "history_limit", "recent_limit", "search_history_limit", "rec_pad_before", "rec_pad_after")
         private val SHARED_NUMBERS = setOf("history_limit", "recent_limit", "search_history_limit", "rec_pad_before", "rec_pad_after")
 

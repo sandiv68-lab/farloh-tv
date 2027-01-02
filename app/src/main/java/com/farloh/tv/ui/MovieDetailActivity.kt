@@ -135,7 +135,7 @@ class MovieDetailActivity : BaseActivity() {
 
     /** The downloaded copy if there is one, otherwise the stream. */
     private fun bestPlayable(): Playable {
-        val entry = Downloads.find(this, "${Kind.MOVIE.name}_$id")
+        val entry = Downloads.find(this, "${Kind.MOVIE.name}_$id", pid)
         if (entry != null && Downloads.status(this, listOf(entry))[entry.key]?.state == DownloadState.DONE) {
             Downloads.playable(this, entry)?.let { return it.copy(tmdbId = it.tmdbId ?: info?.tmdbId) }
         }
@@ -143,7 +143,7 @@ class MovieDetailActivity : BaseActivity() {
     }
 
     private fun onDownload() {
-        val entry = Downloads.find(this, "${Kind.MOVIE.name}_$id")
+        val entry = Downloads.find(this, "${Kind.MOVIE.name}_$id", pid)
         if (entry != null) {
             startActivity(android.content.Intent(this, DownloadsActivity::class.java))
             return
@@ -160,7 +160,7 @@ class MovieDetailActivity : BaseActivity() {
     }
 
     private fun updateDownloadButton() {
-        val entry = Downloads.find(this, "${Kind.MOVIE.name}_$id")
+        val entry = Downloads.find(this, "${Kind.MOVIE.name}_$id", pid)
         download.text = if (entry == null) "Download" else {
             val st = Downloads.status(this, listOf(entry))[entry.key]
             when (st?.state) {

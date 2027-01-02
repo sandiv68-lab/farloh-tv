@@ -509,7 +509,8 @@ class SettingsActivity : BaseActivity() {
         }
 
         val syncCode = Sync.code(this)
-        r += Row.Header("Sync", "sync", R.drawable.ic_refresh, if (syncCode == null) "Share favourites and history between your devices" else "On")
+        r += Row.Header("Sync", "sync", R.drawable.ic_refresh, if (syncCode == null) "Share favourites and history between your devices"
+            else if (Sync.isStopped(this)) "Stopped: the code was changed or deleted" else "On")
         if (syncCode == null) {
             r += Row.Item("Start syncing", "", "On your first device: makes a code for your other devices") { syncStart() }
             r += Row.Item("Join with a code", "", "If you already started on another device") { syncJoin() }
@@ -536,13 +537,13 @@ class SettingsActivity : BaseActivity() {
                     "• Search history\n" +
                     "• Hidden groups, group order and sorting\n" +
                     "• Combined lists on or off\n" +
-                    "• Subtitle language and where subtitles are searched\n" +
+                    "• Subtitle language and when subtitles show\n" +
                     "• History and list limits\n" +
                     "• Extra recording time before and after\n" +
                     "• Parental PIN\n\n" +
                     "NOT SYNCED\n" +
                     "• Your playlists: name, server address, username and password\n" +
-                    "• Subtitle account login\n" +
+                    "• Subtitle account (server and login)\n" +
                     "• Screen, player, sound and storage settings\n" +
                     "• Downloads, recordings and planned recordings\n\n" +
                     "Clearing or removing something that is synced does so on all your synced devices.")

@@ -35,7 +35,7 @@ jobs:
           note() { echo "::$1 title=$2::$(tail -c 1500 "$3" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g')"; }
           [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "::error title=Token::Secret CLOUDFLARE_API_TOKEN is not set"; exit 1; }
           api() { curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/$1" "${@:2}"; }
-          npm install --no-audit --no-fund --no-save wrangler@4.177.0 > npm.txt 2>&1 || { note error npm npm.txt; exit 1; }
+          env -u CLOUDFLARE_API_TOKEN npm install --no-audit --no-fund --no-save wrangler@4.177.0 > npm.txt 2>&1 || { note error npm npm.txt; exit 1; }
           # The account's workers.dev name: made on first use.
           api workers/subdomain > last.txt 2>&1
           SUB=$(jq -r '.result.subdomain // empty' last.txt)

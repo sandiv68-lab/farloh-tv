@@ -286,7 +286,7 @@ class PlayerActivity : BaseActivity() {
                 toast(com.farloh.tv.net.Net.friendlyError(e), long = true); return@launch
             }
             if (channelPanel.visibility != View.VISIBLE) return@launch
-            val local = com.farloh.tv.data.Downloads.list(this@PlayerActivity).associateBy { it.key }
+            val local = com.farloh.tv.data.Downloads.listFor(this@PlayerActivity, p.playlistId).associateBy { it.key }
             val states = com.farloh.tv.data.Downloads.status(this@PlayerActivity, local.values.toList())
             val entries = info.episodes.keys.sorted().map { season ->
                 val label = if (season == 0) "Specials" else "Season $season"
@@ -914,6 +914,7 @@ class PlayerActivity : BaseActivity() {
         handler.removeCallbacks(reconnectRunnable)
         hideStatus()
         val start = if (!isLive && resume) store.resumePosition(p.resumeKey, p.playlistId) else 0L
+        savedKey = "${p.playlistId}|${p.resumeKey}"; savedPos = start
         exo.setMediaItem(mediaItem(p), start)
         exo.prepare()
         exo.play()
@@ -1039,12 +1040,22 @@ class PlayerActivity : BaseActivity() {
         }
     }
 
+    /** What this player saved last (or started from): playlist + title, and the position. */
+    private var savedKey = ""
+    private var savedPos = -1L
+
     private fun savePosition() {
         val exo = player ?: return
         if (items.isEmpty() || isLive) return
         val dur = exo.duration
         if (dur > 0 && dur != C.TIME_UNSET) current.let {
-            store.savePosition(it.resumeKey, exo.currentPosition, dur, it.playlistId, it.seriesId, it.season, it.episode)
+            val pos = exo.currentPosition
+            val key = "${it.playlistId}|${it.resumeKey}"
+            // Paused, nothing new: saving it again would count as the latest change, and undo what was watched on
+            // another device since (Sync).
+            if (key == savedKey && Math.abs(pos - savedPos) < 1_000) return
+            savedKey = key; savedPos = pos
+            store.savePosition(it.resumeKey, pos, dur, it.playlistId, it.seriesId, it.season, it.episode)
         }
     }
 

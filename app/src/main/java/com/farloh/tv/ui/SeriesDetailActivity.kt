@@ -88,7 +88,7 @@ class SeriesDetailActivity : BaseActivity() {
         episodeAdapter.onClick = { _, pos -> playEpisode(pos, external = null) }
         episodeAdapter.onLongClick = { ep, pos ->
             val key = episodeKey(ep)
-            val downloaded = Downloads.find(this, key) != null
+            val downloaded = Downloads.find(this, key, pid) != null
             val watched = store.isWatched(key, pid)
             AlertDialog.Builder(this)
                 .setTitle(episodeTitle(ep))
@@ -314,7 +314,7 @@ class SeriesDetailActivity : BaseActivity() {
     private fun bindEpisode(v: View, ep: Episode) {
         v.findViewById<ImageView>(R.id.thumb).loadImage(ep.image ?: cover)
         v.findViewById<TextView>(R.id.title).text = episodeTitle(ep)
-        val dl = Downloads.find(this, "${Kind.EPISODE.name}_${ep.id}")
+        val dl = Downloads.find(this, "${Kind.EPISODE.name}_${ep.id}", pid)
         v.findViewById<TextView>(R.id.meta).text = listOfNotNull(
             ep.duration.ifBlank { null },
             dl?.let { "⬇ in Downloads" },

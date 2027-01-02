@@ -371,7 +371,11 @@ class BrowseActivity : BaseActivity() {
         lifecycleScope.launch {
             parts = store.viewPlaylists().map { pl ->
                 try {
-                    Part(pl, Catalog.load(this@BrowseActivity, section, pl.id), null)
+                    // Groups un-hidden on another device (Sync) weren't downloaded here: fetch them now.
+                    val missing = Catalog.missesShownCategories(this@BrowseActivity, section, pl.id)
+                    if (missing) toast("Downloading the groups that are shown again…")
+                    val fresh = if (missing) runCatching { Catalog.refresh(this@BrowseActivity, section, pl.id) }.getOrNull() else null
+                    Part(pl, fresh ?: Catalog.load(this@BrowseActivity, section, pl.id), null)
                 } catch (e: Exception) {
                     Part(pl, null, Net.friendlyError(e))
                 }

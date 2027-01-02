@@ -18,7 +18,11 @@ object DownloadPrompt {
 
     fun start(activity: BaseActivity, items: List<Playable>, title: String, onStarted: () -> Unit = {}) {
         val todo = items.filter { Downloads.find(activity, it.resumeKey) == null }
-        if (todo.isEmpty()) { activity.toast("Already in Downloads"); return }
+        if (todo.isEmpty()) {
+            val other = items.any { Downloads.find(activity, it.resumeKey, it.playlistId) == null }
+            activity.toast(if (other) "A title from another playlist has the same number in Downloads. Delete that one first." else "Already in Downloads", long = other)
+            return
+        }
 
         val checking = AlertDialog.Builder(activity)
             .setTitle("Checking size…")
