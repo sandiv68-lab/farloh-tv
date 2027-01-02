@@ -41,7 +41,7 @@ data class Playable(
 /** Movies & TV Shows → Recently watched: notes what's being played (not live channels or recordings). */
 object WatchLog {
     fun note(ctx: Context, p: Playable) {
-        if (p.id.startsWith("rec_")) return
+        if (p.id.startsWith("rec_") || p.id.startsWith("old_")) return // recordings; downloads from before a renewal
         val store = Store.get(ctx)
         val now = System.currentTimeMillis()
         when (p.kind) {

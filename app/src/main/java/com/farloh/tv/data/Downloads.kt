@@ -36,7 +36,9 @@ data class DownloadEntry(
     /** Different for every attempt, so an old attempt still shutting down can't delete the new one's file. */
     val fileTag: String = "",
 ) {
-    val fileName: String get() = "${kind.name.lowercase()}_$streamId${if (fileTag.isEmpty()) "" else "_$fileTag"}.${ext.ifBlank { "mp4" }}"
+    /** From before a renewal: still plays, but its number means another title now. */
+    val fromOldServer: Boolean get() = streamId.startsWith("old_")
+    val fileName: String get() = "${kind.name.lowercase()}_${if (fromOldServer) streamId.substringAfter('_').substringAfter('_') else streamId}${if (fileTag.isEmpty()) "" else "_$fileTag"}.${ext.ifBlank { "mp4" }}"
 }
 
 enum class DownloadState { WAITING, QUEUED, RUNNING, PAUSED, DONE, FAILED, MISSING }
@@ -317,6 +319,7 @@ object Downloads {
     @Synchronized
     fun retry(ctx: Context, entry: DownloadEntry): String? {
         val e = find(ctx, entry.key) ?: return "It's no longer in Downloads."
+        if (e.fromOldServer) return "This came from your old server. Open the title and download it again."
         val store = Store.get(ctx)
         store.playlists().firstOrNull { it.id == e.playlistId } ?: return "The playlist for this download was removed."
         folder(ctx) ?: return "No storage available."
@@ -325,6 +328,32 @@ object Downloads {
         save(ctx, list(ctx).map { if (it.key == e.key) it.copy(dmId = -1, waiting = true, tries = 0, retryAt = 0) else it })
         pump(ctx)
         return null
+    }
+
+    /**
+     * A playlist was renewed onto a server with other numbers: finished downloads get a name of their own, so
+     * they aren't taken for the title that has their number now. Unfinished ones are removed (they'd fetch
+     * another title). Returns old key → new key, and how many were removed.
+     */
+    @Synchronized
+    fun detach(ctx: Context, pid: String, kind: Kind): Pair<Map<String, String>, Int> {
+        val mine = list(ctx).filter { it.playlistId == pid && it.kind == kind && !it.fromOldServer }
+        if (mine.isEmpty()) return emptyMap<String, String>() to 0
+        val st = status(ctx, mine)
+        val (done, rest) = mine.partition { st[it.key]?.state == DownloadState.DONE }
+        rest.forEach { delete(ctx, it) }
+        val mark = System.currentTimeMillis().toString(36)
+        val keys = HashMap<String, String>()
+        save(ctx, list(ctx).map { e ->
+            if (done.none { it.key == e.key }) e else {
+                val id = "old_${mark}_${e.streamId}"
+                val key = "${e.kind.name}_$id"
+                keys[e.key] = key
+                File(ctx.filesDir, "subs/${e.key}.srt").let { if (it.exists()) it.renameTo(File(ctx.filesDir, "subs/$key.srt")) }
+                e.copy(key = key, streamId = id)
+            }
+        })
+        return keys to rest.size
     }
 
     @Synchronized
