@@ -107,6 +107,8 @@ class Store private constructor(context: Context) {
             if (it.id == id) it.copy(name = name ?: it.name, account = account ?: it.account) else it
         })
         val new = playlists().firstOrNull { it.id == id } ?: return
+        // Poster links in Recently watched may still have the previous server's address (see imageForSync).
+        if (old != null) prefs.edit().putStringSet("old_hosts", prefs.getStringSet("old_hosts", emptySet()).orEmpty().toHashSet().apply { add(host(old.account.server)) }).apply()
         // Another server or username: other devices may only recognise it by the new login once it's sure that the
         // numbers are the same (see Renewal: confirmLogin, or renewSyncId if they aren't).
         if (old == null || fingerprint(old.account) == fingerprint(new.account)) recordPlaylist(new, old)
@@ -162,7 +164,28 @@ class Store private constructor(context: Context) {
         return d.take(12).joinToString("") { "%02x".format(it) }
     }
 
-    /** The playlist's name and every login it has had (renewals), as fingerprints. */
+    private fun host(server: String) = runCatching { android.net.Uri.parse(server).host }.getOrNull().orEmpty().lowercase()
+
+    /**
+     * A poster link as Sync may send it: this playlist's server address becomes "{server}", and a link with any
+     * other server address, username or password of this device in it isn't sent at all (null).
+     */
+    fun imageForSync(pid: String, url: String): String? {
+        val lists = playlists()
+        val mine = lists.firstOrNull { it.id == pid }?.let { host(it.account.server) }.orEmpty()
+        val sent = if (mine.isNotEmpty() && host(url) == mine) url.replace(mine, SERVER_MARK, ignoreCase = true) else url
+        val pieces = sent.split('/', '?', '&', '=', ':', '@', '#').map { it.lowercase() }
+        fun has(word: String) = word.isNotEmpty() && listOf(word, android.net.Uri.encode(word)).any { w ->
+            w.lowercase().let { it in pieces || (it.length >= 4 && sent.contains(it, ignoreCase = true)) } }
+        val secret = lists.any { has(host(it.account.server)) || has(it.account.username) || has(it.account.password) } ||
+            prefs.getStringSet("old_hosts", emptySet()).orEmpty().any { has(it) }
+        return sent.takeIf { !secret }
+    }
+
+    fun imageFromSync(pid: String, url: String): String =
+        if (SERVER_MARK !in url) url else playlists().firstOrNull { it.id == pid }?.let { url.replace(SERVER_MARK, host(it.account.server)) }.orEmpty()
+
+    /** Every login it has had (renewals), as fingerprints. */
     private fun recordPlaylist(p: Playlist, old: Playlist?) {
         if (p.sid.isEmpty()) return
         val prev = (Records.get(app, p.sid, "pl", p.sid)?.value as? JSONObject)?.optJSONArray("fp")
@@ -171,7 +194,7 @@ class Store private constructor(context: Context) {
         old?.let { fps += fingerprint(it.account) }
         fps += fingerprint(p.account)
         if (old != null && old.name == p.name && fingerprint(old.account) == fingerprint(p.account) && prev != null) return
-        Records.put(app, p.sid, "pl", p.sid, JSONObject().put("n", p.name).put("fp", JSONArray(fps.toList())))
+        Records.put(app, p.sid, "pl", p.sid, JSONObject().put("fp", JSONArray(fps.toList())))
     }
 
     /** Removes a playlist and everything saved for it. Returns the playlist now active (or null if none left). */
@@ -855,7 +878,8 @@ class Store private constructor(context: Context) {
             }
             type.startsWith("watch.") && sec != null -> {
                 val others = watchHistory(sec, pid).filter { it.id != id }
-                val list = if (deleted || o == null) others else others + WatchEntry(id, o.optString("n"), o.optString("i").ifEmpty { null },
+                val image = o?.optString("i")?.ifEmpty { null } ?: watchHistory(sec, pid).firstOrNull { it.id == id }?.image
+                val list = if (deleted || o == null) others else others + WatchEntry(id, o.optString("n"), image,
                     time(o), o.optString("e").ifEmpty { null })
                 saveWatchHistory(sec, pid, list.sortedByDescending { it.time })
             }
@@ -966,6 +990,7 @@ class Store private constructor(context: Context) {
          * Shared by all devices (synced): subtitles, list sizes, recording margins. Also shared, saved separately:
          * the parental PIN, combined lists, search history and sort choices.
          */
+        private const val SERVER_MARK = "{server}"
         private val SHARED_KEYS = setOf("subtitle_mode", "subtitle_language", "subs_languages", "subs_server", "subs_custom_url",
             "history_limit", "recent_limit", "search_history_limit", "rec_pad_before", "rec_pad_after")
         private val SHARED_NUMBERS = setOf("history_limit", "recent_limit", "search_history_limit", "rec_pad_before", "rec_pad_after")

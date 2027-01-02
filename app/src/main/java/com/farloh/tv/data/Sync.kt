@@ -55,6 +55,9 @@ object Sync {
     /** What's wrong, for the Sync page; null = nothing. */
     fun problem(ctx: Context): String? = p(ctx).getString("problem", null)
 
+    /** Added to questions before clearing something: it's cleared everywhere. Empty when sync is off. */
+    fun warning(ctx: Context) = if (isOn(ctx)) "\n\nSync is on, so this is also cleared on all your other synced devices." else ""
+
     fun pretty(code: String) = "FARLOH-${code.take(4)}-${code.drop(4)}"
 
     /** What was typed → the code: capitals, dashes and the FARLOH in front don't matter. Null = can't be one. */
@@ -230,7 +233,7 @@ object Sync {
             val changes = JSONArray()
             for ((k, raw) in sending) {
                 val o = JSONObject(raw)
-                changes.put(JSONObject().put("k", k).put("c", o.optLong("c")).apply { if (o.optInt("x") == 1) put("x", 1) else put("v", o.opt("v")) })
+                changes.put(JSONObject().put("k", k).put("c", o.optLong("c")).apply { if (o.optInt("x") == 1) put("x", 1) else put("v", outgoing(ctx, k, o.opt("v"))) })
             }
             val now = System.currentTimeMillis()
             val res = post(code, "sync", JSONObject().put("since", since).put("now", now).put("changes", changes))
@@ -260,6 +263,22 @@ object Sync {
         return arrived
     }
 
+    /** What is sent of a record: never a playlist's name (often the server or username) or a login inside a poster link. */
+    private fun outgoing(ctx: Context, key: String, value: Any?): Any? {
+        val (sid, type) = key.split("|", limit = 3)
+        if (value !is JSONObject) return value
+        return when {
+            type == "pl" -> JSONObject().put("fp", value.optJSONArray("fp"))
+            type.startsWith("watch.") -> JSONObject(value.toString()).apply {
+                val store = Store.get(ctx)
+                val image = optString("i")
+                val safe = if (image.isEmpty()) null else store.playlists().firstOrNull { it.sid == sid }?.let { store.imageForSync(it.id, image) }
+                put("i", safe ?: "")
+            }
+            else -> value
+        }
+    }
+
     private fun apply(ctx: Context, changes: JSONArray, from: Int, to: Int, shift: Long, busy: Set<String>): Boolean {
         val store = Store.get(ctx)
         val pids = store.playlists().associate { it.sid to it.id }
@@ -271,6 +290,7 @@ object Sync {
             val (sid, type, id) = parts
             val deleted = r.optInt("x") == 1
             val value = if (deleted || r.isNull("v")) null else r.opt("v")
+            if (type.startsWith("watch.") && value is JSONObject) pids[sid]?.let { value.put("i", store.imageFromSync(it, value.optString("i"))) }
             if (type == "pl" && sid != Records.SHARED) remember(ctx, sid, value as? JSONObject)
             if (sid != Records.SHARED && sid !in pids) continue // a subscription this device doesn't have
             if (sid in busy) { p(ctx).edit().putBoolean("again", true).apply(); continue }

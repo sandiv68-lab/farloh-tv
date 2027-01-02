@@ -194,7 +194,10 @@ class SettingsActivity : BaseActivity() {
         r += Row.Item("History limit", limitLabel(store.historyLimit), "Size of \"Recently watched\" in Live TV, Movies and TV Shows") {
             val labels = HISTORY_LIMITS.map { limitLabel(it) } + "Clear history now"
             Dialogs.choose(this, "History limit", labels, HISTORY_LIMITS + (-1), store.historyLimit) {
-                if (it == -1) { store.clearHistory(); toast("Recently watched cleared (resume points kept)") } else store.historyLimit = it
+                if (it == -1) Dialogs.confirm(this, "Clear Recently watched?",
+                    "Recently watched in Live TV, Movies and TV Shows is emptied, for all playlists. Where you stopped and what you've watched is kept." + Sync.warning(this), "Clear") {
+                    store.clearHistory(); toast("Recently watched cleared"); refresh()
+                } else store.historyLimit = it
                 refresh()
             }
         }
@@ -479,7 +482,7 @@ class SettingsActivity : BaseActivity() {
         r += Row.Item("Search history", if (searches == 0) "Empty" else Fmt.count(searches, "search", "searches"),
             "Your recent searches. Tap to clear") {
             if (searches == 0) toast("Search history is already empty")
-            else Dialogs.confirm(this, "Clear search history?", "Your $searches recent search(es) will be removed.", "Clear") {
+            else Dialogs.confirm(this, "Clear search history?", "Your $searches recent search(es) will be removed." + Sync.warning(this), "Clear") {
                 store.clearSearchHistory(); toast("Search history cleared"); refresh()
             }
         }
@@ -526,13 +529,27 @@ class SettingsActivity : BaseActivity() {
         }
         r += Row.Item("What is synced?", "") {
             AlertDialog.Builder(this).setTitle("What is synced?")
-                .setMessage("Synced between your devices:\n• Favourites and Recently watched\n• Where you stopped, and what you've watched\n" +
-                    "• Hidden groups, their order and sorting\n• Subtitle settings, list sizes, recording extra time, search history and the parental PIN\n\n" +
-                    "Stays on each device:\n• Server logins (never sent)\n• Screen, player and sound settings\n• Downloads and recordings\n\n" +
-                    "It's kept online under your code only. Anyone who has the code can see and change it, so only share it with your household. " +
-                    "A code nobody uses for 6 months is deleted.")
+                .setMessage("SYNCED\n" +
+                    "• Favourites (channels, movies, TV shows)\n" +
+                    "• Recently watched (channels, movies, TV shows)\n" +
+                    "• Where you stopped in each movie and episode, and what is watched\n" +
+                    "• Search history\n" +
+                    "• Hidden groups, group order and sorting\n" +
+                    "• Combined lists on or off\n" +
+                    "• Subtitle language and where subtitles are searched\n" +
+                    "• History and list limits\n" +
+                    "• Extra recording time before and after\n" +
+                    "• Parental PIN\n\n" +
+                    "NOT SYNCED\n" +
+                    "• Your playlists: name, server address, username and password\n" +
+                    "• Subtitle account login\n" +
+                    "• Screen, player, sound and storage settings\n" +
+                    "• Downloads, recordings and planned recordings\n\n" +
+                    "Clearing or removing something that is synced does so on all your synced devices.")
                 .setPositiveButton("OK", null).show()
         }
+
+        r += Row.Item("Privacy", "", "Your playlist logins stay on this device") { showPrivacy() }
 
         r += Row.Header("Backup & restore", "backup", R.drawable.ic_backup,
             "Save playlists, favourites and settings to a file")
@@ -558,6 +575,7 @@ class SettingsActivity : BaseActivity() {
 
         r += Row.Header("About", "about", R.drawable.ic_info, "Version ${BuildConfig.VERSION_NAME}")
         r += Row.Item("Farloh TV", "Version ${BuildConfig.VERSION_NAME}") { }
+        r += Row.Item("Privacy", "", "Your playlist logins stay on this device") { showPrivacy() }
         return r
     }
 
@@ -728,6 +746,20 @@ class SettingsActivity : BaseActivity() {
         AlertDialog.Builder(this).setTitle(Sync.pretty(code))
             .setMessage("On your other device, open Settings → Sync → Join with a code, and enter this code.\n\n" +
                 "It works like a password, so only share it with your household. You can always find it here again.")
+            .setPositiveButton("OK", null).show()
+    }
+
+    private fun showPrivacy() {
+        AlertDialog.Builder(this).setTitle("Privacy")
+            .setMessage("YOUR PLAYLISTS STAY PRIVATE\n" +
+                "Your playlist's name, server address, username and password are never synced. They stay on this device and are only used to connect to your own provider.\n\n" +
+                "IF YOU TURN ON SYNC\n" +
+                "Your favourites, history and some settings are kept online, so your other devices can get them. There is no account, and your name or email isn't asked. " +
+                "To recognise the same playlist on another device, a scrambled code made from the server address and username is sent, never the address or username themselves.\n\n" +
+                "Your sync code works like a password: anyone who has it can see and change what is synced. " +
+                "You can delete the online copy any time under Sync → Turn off sync. A code nobody uses for 6 months is deleted.\n\n" +
+                "BACKUP FILES\n" +
+                "A backup you make yourself does include your playlist logins and sync code, so you can restore everything. Keep that file private.")
             .setPositiveButton("OK", null).show()
     }
 

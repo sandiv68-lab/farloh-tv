@@ -230,7 +230,9 @@ class SearchActivity : BaseActivity() {
                     when (which) {
                         0 -> { query.setText(text); search() }
                         1 -> { store.removeSearch(text); show(shown) }
-                        else -> { store.clearSearchHistory(); show(shown); toast("Search history cleared") }
+                        else -> Dialogs.confirm(this, "Clear search history?", "All your recent searches are removed." + com.farloh.tv.data.Sync.warning(this), "Clear") {
+                            store.clearSearchHistory(); show(shown); toast("Search history cleared")
+                        }
                     }
                 }
                 .setNegativeButton("Close", null).show()

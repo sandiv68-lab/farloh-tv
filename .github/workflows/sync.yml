@@ -58,6 +58,10 @@ jobs:
             "triggers": { "crons": ["17 19 * * *"] } }
           JSON
           npx wrangler d1 execute "$NAME" --remote --yes --file schema.sql > schema.txt 2>&1 || { note error Schema schema.txt; exit 1; }
+          # One time: playlist names and poster links sent by test build 107 are removed from the test copy.
+          if [ "$NAME" = farloh-sync-test ]; then
+            npx wrangler d1 execute "$NAME" --remote --yes --command "UPDATE records SET v = json_remove(v, '$.n') WHERE k LIKE '%|pl|%' AND v IS NOT NULL; UPDATE records SET v = json_remove(v, '$.i') WHERE k LIKE '%|watch.%' AND v IS NOT NULL;" > clean.txt 2>&1 || { note error Clean clean.txt; exit 1; }
+          fi
           npx wrangler deploy > deploy.txt 2>&1 || { note error Deploy deploy.txt; exit 1; }
           URL="https://$NAME.$SUB.workers.dev"
           # A real round trip: start a code, store something, read it back, delete it.
