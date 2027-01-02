@@ -1,0 +1,69 @@
+name: Deploy sync service
+
+on:
+  push:
+    # dev = the test service (test builds use it), main = the real one. Their data is kept apart.
+    branches: [main, dev]
+    paths: ["sync/**", ".github/workflows/sync.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: sync-${{ github.ref }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: 489085fae50206499e916e06b6f5bdb1
+      WRANGLER_SEND_METRICS: "false"
+      NAME: ${{ github.ref == 'refs/heads/main' && 'farloh-sync' || 'farloh-sync-test' }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      - name: Test
+        run: node --no-warnings sync/test.mjs
+      - name: Deploy
+        working-directory: sync
+        run: |
+          set -uo pipefail
+          note() { echo "::$1 title=$2::$(tail -c 1500 "$3" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g')"; }
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "::error title=Token::Secret CLOUDFLARE_API_TOKEN is not set"; exit 1; }
+          api() { curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/$1" "${@:2}"; }
+          npm install --no-audit --no-fund --no-save wrangler@4.177.0 > npm.txt 2>&1 || { note error npm npm.txt; exit 1; }
+          # The account's workers.dev name: made on first use.
+          SUB=$(api workers/subdomain | jq -r '.result.subdomain // empty')
+          if [ -z "$SUB" ]; then
+            SUB="farloh-$(echo "$CLOUDFLARE_ACCOUNT_ID" | cut -c1-6)"
+            api workers/subdomain -X PUT --data "{\"subdomain\":\"$SUB\"}" > sub.txt
+            jq -e .success sub.txt > /dev/null || { note error Subdomain sub.txt; exit 1; }
+          fi
+          DB=$(api "d1/database?name=$NAME" | jq -r --arg n "$NAME" '.result[]? | select(.name==$n) | .uuid')
+          if [ -z "$DB" ]; then
+            api d1/database -X POST --data "{\"name\":\"$NAME\",\"primary_location_hint\":\"apac\"}" > db.txt
+            DB=$(jq -r '.result.uuid // empty' db.txt)
+            [ -n "$DB" ] || { note error Database db.txt; exit 1; }
+          fi
+          cat > wrangler.json <<JSON
+          { "name": "$NAME", "main": "worker.js", "compatibility_date": "2026-12-01", "workers_dev": true, "preview_urls": false,
+            "d1_databases": [{ "binding": "DB", "database_name": "$NAME", "database_id": "$DB" }],
+            "ratelimits": [{ "name": "LIMIT", "namespace_id": "$([ "$NAME" = farloh-sync ] && echo 1001 || echo 1002)", "simple": { "limit": 60, "period": 60 } }],
+            "triggers": { "crons": ["17 19 * * *"] } }
+          JSON
+          npx wrangler d1 execute "$NAME" --remote --yes --file schema.sql > schema.txt 2>&1 || { note error Schema schema.txt; exit 1; }
+          npx wrangler deploy > deploy.txt 2>&1 || { note error Deploy deploy.txt; exit 1; }
+          URL="https://$NAME.$SUB.workers.dev"
+          # A real round trip: start a code, store something, read it back, delete it.
+          CODE=$(tr -dc 'A-HJ-NP-Z2-9' < /dev/urandom | head -c 8)
+          go() { curl -sS --max-time 20 -X POST -H "Authorization: Bearer $CODE" -H "Content-Type: application/json" "$URL/v1/$1" --data "$2"; }
+          for i in $(seq 1 12); do go start '{}' > check.txt 2>&1; grep -q '"ok":true' check.txt && break; sleep 10; done
+          NOW=$(date +%s000)
+          go sync "{\"since\":0,\"now\":$NOW,\"changes\":[{\"k\":\"t|fav.live|1\",\"v\":1,\"c\":$NOW}]}" >> check.txt
+          go sync '{"since":0}' > back.txt; cat back.txt >> check.txt
+          go delete '{}' >> check.txt
+          grep -q 't|fav.live|1' back.txt || { note error Check check.txt; exit 1; }
+          echo "::notice title=Sync service::$URL works"

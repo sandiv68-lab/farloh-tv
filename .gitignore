@@ -10,3 +10,7 @@ captures/
 *.jks
 *.keystore
 keystore.properties
+
+sync/node_modules/
+sync/wrangler.json
+sync/*.txt
