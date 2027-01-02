@@ -30,19 +30,22 @@ jobs:
       - name: Deploy
         working-directory: sync
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
+          trap 'c=$?; [ $c -ne 0 ] && echo "::error title=Stopped::after line $LINENO, code $c: $(cat last.txt 2>/dev/null | tail -c 600 | tr "\n" " ")"' EXIT
           note() { echo "::$1 title=$2::$(tail -c 1500 "$3" | sed ':a;N;$!ba;s/%/%25/g;s/\r/%0D/g;s/\n/%0A/g')"; }
           [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "::error title=Token::Secret CLOUDFLARE_API_TOKEN is not set"; exit 1; }
           api() { curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H "Content-Type: application/json" "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/$1" "${@:2}"; }
           npm install --no-audit --no-fund --no-save wrangler@4.177.0 > npm.txt 2>&1 || { note error npm npm.txt; exit 1; }
           # The account's workers.dev name: made on first use.
-          SUB=$(api workers/subdomain | jq -r '.result.subdomain // empty')
+          api workers/subdomain > last.txt 2>&1
+          SUB=$(jq -r '.result.subdomain // empty' last.txt)
           if [ -z "$SUB" ]; then
             SUB="farloh-$(echo "$CLOUDFLARE_ACCOUNT_ID" | cut -c1-6)"
             api workers/subdomain -X PUT --data "{\"subdomain\":\"$SUB\"}" > sub.txt
             jq -e .success sub.txt > /dev/null || { note error Subdomain sub.txt; exit 1; }
           fi
-          DB=$(api "d1/database?name=$NAME" | jq -r --arg n "$NAME" '.result[]? | select(.name==$n) | .uuid')
+          api "d1/database?name=$NAME" > last.txt 2>&1
+          DB=$(cat last.txt | jq -r --arg n "$NAME" '.result[]? | select(.name==$n) | .uuid')
           if [ -z "$DB" ]; then
             api d1/database -X POST --data "{\"name\":\"$NAME\",\"primary_location_hint\":\"apac\"}" > db.txt
             DB=$(jq -r '.result.uuid // empty' db.txt)
@@ -58,7 +61,7 @@ jobs:
           npx wrangler deploy > deploy.txt 2>&1 || { note error Deploy deploy.txt; exit 1; }
           URL="https://$NAME.$SUB.workers.dev"
           # A real round trip: start a code, store something, read it back, delete it.
-          CODE=$(tr -dc 'A-HJ-NP-Z2-9' < /dev/urandom | head -c 8)
+          CODE=$(node -e 'const a="ABCDEFGHJKLMNPQRSTUVWXYZ23456789";console.log([...crypto.getRandomValues(new Uint8Array(8))].map(b=>a[b%32]).join(""))')
           go() { curl -sS --max-time 20 -X POST -H "Authorization: Bearer $CODE" -H "Content-Type: application/json" "$URL/v1/$1" --data "$2"; }
           for i in $(seq 1 12); do go start '{}' > check.txt 2>&1; grep -q '"ok":true' check.txt && break; sleep 10; done
           NOW=$(date +%s000)
